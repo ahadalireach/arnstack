@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import test from 'node:test'
 import { durableBullets, foldSessions } from '../skills/orchestrator/scripts/memory.mjs'
-import { formatOutput, isSlashCommand, mergeHooks, mergeRulesBlock, normalizeInput, tomlDefinesHooks, transcriptFiles } from '../skills/orchestrator/scripts/memory-hooks.mjs'
-import { rank, redact, relativePath, sanitizeRemote, similarity, tokens } from '../skills/orchestrator/scripts/memory-store.mjs'
+import { formatOutput, isSlashCommand, mergeHooks, mergeRulesBlock, normalizeInput, transcriptFiles } from '../skills/orchestrator/scripts/memory-hooks.mjs'
+import { acquireFileLock, rank, redact, relativePath, sanitizeRemote, similarity, tokens } from '../skills/orchestrator/scripts/memory-store.mjs'
 
 const cli = resolve('bin/arnstack.mjs')
 
@@ -359,21 +359,30 @@ test('merging helpers keep unrelated hooks and rule text intact', () => {
   assert.equal(mergeRulesBlock('', true), '')
 })
 
-test('a global install connects memory for the named agents, or defaults plus detected ones, unless --no-memory', t => {
-  const { home, run, root } = fixture(t, { agents: ['.kiro'] })
-  const skipped = run(root, ['--skill', 'learn', '--agent', 'codex', '--yes', '--no-memory'])
+test('full global installs connect memory by default and individual skills opt in explicitly', t => {
+  const { home, run, root, json, store } = fixture(t, { agents: ['.kiro'] })
+  for (const args of [['install', 'review'], ['-s', 'learn'], ['install', '--global', '--no-memory']]) {
+    assert.equal(json(root, [...args, '--dry-run']).memory, undefined)
+  }
+  const skipped = run(root, ['install', '--global', '--agent', 'codex', '--no-memory'])
   assert.doesNotMatch(skipped.stdout, /memory/i)
   assert.ok(!existsSync(join(home, '.codex/hooks.json')))
-  const named = JSON.parse(run(root, ['--skill', 'learn', '--agent', 'codex', '--dry-run']).stdout)
-  assert.deepEqual(named.memory.agents.map(a => a.agent), ['codex'])
-  const agy = JSON.parse(run(root, ['--skill', 'learn', '--agent', 'antigravity', '--dry-run']).stdout)
-  assert.deepEqual(agy.memory.agents.map(a => a.agent), ['antigravity'])
-  const defaults = JSON.parse(run(root, ['--skill', 'learn', '--dry-run']).stdout)
+  assert.ok(!existsSync(store))
+  const defaults = json(root, ['install', '--global', '--dry-run'])
   assert.deepEqual(defaults.memory.agents.map(a => a.agent).sort(), ['antigravity', 'claude', 'codex', 'kiro'])
-  const installed = run(root, ['--skill', 'learn', '--agent', 'codex', '--yes'])
+  const named = json(root, ['--skill', 'learn', '--agent', 'codex', '--memory', '--dry-run'])
+  assert.deepEqual(named.memory.agents.map(a => a.agent), ['codex'])
+  const agy = json(root, ['install', 'learn', '--agent', 'agy', '--memory', '--dry-run'])
+  assert.deepEqual(agy.memory.agents.map(a => a.agent), ['antigravity'])
+  const installed = run(root, ['install', 'learn', '--agent', 'codex', '--memory'])
   assert.match(installed.stdout, /Connected cross-project memory for codex/)
   assert.ok(existsSync(join(home, '.codex/hooks.json')))
   assert.ok(!existsSync(join(home, '.kiro/hooks/arnstack-memory.json')))
+  const runtime = join(store, 'runtime/memory.mjs')
+  writeFileSync(runtime, '// previous runtime')
+  run(root, ['install', 'review'])
+  assert.equal(readFileSync(runtime, 'utf8'), '// previous runtime')
+  assert.ok(!existsSync(join(home, '.claude/settings.json')))
 })
 
 test('flow briefs include saved notes and wipe removes memory pools', t => {
@@ -422,6 +431,22 @@ test('environment-style secrets are redacted and stored text cannot close the me
     assert.doesNotMatch(start.slice('<arnstack-memory>'.length, -'</arnstack-memory>'.length), /<\/?arnstack-memory|<b>/i)
   }
   assert.doesNotMatch(run(good, ['memory', 'context']).stdout.slice(0, -20), /<\/arnstack-memory>\n?.+/)
+})
+
+test('a delayed stale lock check cannot evict a new owner', t => {
+  const { root } = fixture(t)
+  const path = join(root, 'bundle')
+  const release = acquireFileLock(path, 100)
+  let releaseReplacement
+  // Another waiter replaces the dead owner's lock while the first checks its PID.
+  t.mock.method(process, 'kill', () => {
+    release()
+    releaseReplacement = acquireFileLock(path, 100)
+    throw Object.assign(Error('owner exited'), { code: 'ESRCH' })
+  }, { times: 1 })
+  assert.throws(() => acquireFileLock(path, 20), /is busy/)
+  releaseReplacement()
+  assert.ok(!existsSync(path + '.lock'))
 })
 
 test('a crashed writer lock is cleared at once and a busy lock never stalls a hook', t => {
@@ -615,16 +640,12 @@ test('session end returns quickly and daily maintenance runs on its own', t => {
   assert.ok(existsSync(join(store, 'global/last-compact.json')))
 })
 
-test('second-pass fixes: short secret names, gemini budget, busy locks, path prompts, toml detection and quoted patches', t => {
+test('second-pass fixes: short secret names, gemini budget, busy locks, path prompts and quoted patches', t => {
   for (const input of ['pw: "hunter2hunter2"', 'DB_PASS=s3cretvalue1', 'SECRET_KEY_BASE=abcdef0123456789']) {
     assert.match(redact(input), /\[REDACTED\]/, input)
   }
   assert.equal(isSlashCommand('/compact now'), true)
   assert.equal(isSlashCommand('/tmp is full, please clean it'), false)
-  assert.equal(tomlDefinesHooks('[features]\nhooks = true\n[profiles.x]\nhooks = "y"\n'), false)
-  for (const text of ['[hooks]\n', '[[hooks.Stop]]\n', '[ "hooks" ]\n', 'hooks.Stop = []\n', '"hooks" = {}\n']) {
-    assert.equal(tomlDefinesHooks(text), true, text)
-  }
   const { json, hook, repo, root, store, run } = fixture(t)
   const app = repo('app', { 'package.json': '{"name":"app"}' })
   for (let i = 0; i < 30; i++) json(app, ['memory', 'note', `Gemini budget note ${i} ` + 'filler'.repeat(30)])
@@ -704,10 +725,112 @@ test('ordinary prompts teach durable notes with explicit global scope and privac
   assert.equal(json(other, ['recall', 'SQLite', '--project']).results.length, 0)
 })
 
-test('Codex approval records can coexist with hooks.json', () => {
+test('Codex installs alongside approval records and inline hooks without rewriting config.toml', t => {
+  const { root, run, json, home } = fixture(t, { agents: ['custom-codex'] })
+  const dir = join(home, 'custom-codex')
+  const env = { extraEnv: { CODEX_HOME: dir } }
+  const config = join(dir, 'config.toml')
+  const path = join(dir, 'hooks.json')
+  const original = '{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"echo json"}]}]}}\n'
   const approvals = '[hooks.state."/Users/me/.codex/hooks.json:stop:0:0"]\ntrusted_hash = "sha256:abc"\n'
-  assert.equal(tomlDefinesHooks(approvals), false)
-  assert.equal(tomlDefinesHooks(approvals + '[[hooks.Stop]]\n'), true)
+  const inline = '[[hooks.Stop]]\n[[hooks.Stop.hooks]]\ntype = "command"\ncommand = "echo inline"\n'
+  writeFileSync(path, original)
+  for (const text of [approvals, approvals + inline]) {
+    writeFileSync(config, text)
+    const args = ['install', '--global', '--agent', 'codex']
+    const preview = json(root, [...args, '--dry-run'], env)
+    assert.deepEqual(preview.memory.agents, [{ agent: 'codex', files: ['write ' + path] }])
+    assert.equal(readFileSync(path, 'utf8'), original)
+    assert.match(run(root, args, env).stdout, /Connected cross-project memory for codex/)
+    assert.deepEqual(json(root, ['memory', 'hooks', 'install', '--agent', 'codex'], env).agents[0].files, [])
+    const { hooks } = JSON.parse(readFileSync(path, 'utf8'))
+    assert.equal(hooks.Stop.length, 2)
+    assert.equal(hooks.Stop[0].hooks[0].command, 'echo json')
+    assert.equal(json(root, ['memory', 'hooks', 'status'], env).agents.codex.installed, true)
+    assert.equal(readFileSync(config, 'utf8'), text)
+    json(root, ['memory', 'hooks', 'uninstall', '--agent', 'codex'], env)
+    assert.equal(readFileSync(config, 'utf8'), text)
+    assert.equal(readFileSync(path, 'utf8'), original)
+  }
+})
+
+test('Gemini uninstall honors settings ownership recorded before profile support', t => {
+  const { home, root, store, json } = fixture(t)
+  const settings = join(home, '.gemini/settings.json')
+  const hooks = action => json(root, ['memory', 'hooks', action, '--agent', 'gemini'])
+  for (const reinstall of [false, true]) {
+    hooks('install')
+    writeFileSync(join(store, 'global/integrations.json'), JSON.stringify({ gemini: { created: true } }))
+    if (reinstall) hooks('install')
+    hooks('uninstall')
+    assert.ok(!existsSync(settings))
+  }
+})
+
+test('linked profiles can share the standard hooks file but cannot redirect writes elsewhere', { skip: process.platform === 'win32' }, t => {
+  const { home, root, json, run, store } = fixture(t, { agents: ['.codex', 'profile'] })
+  const path = join(home, '.codex/hooks.json')
+  const link = join(home, 'profile/hooks.json')
+  const env = { extraEnv: { CODEX_HOME: join(home, 'profile') } }
+  const original = '{"description":"shared"}\n'
+  writeFileSync(path, original)
+  symlinkSync('../.codex/hooks.json', link)
+  const install = ['memory', 'hooks', 'install', '--agent', 'codex']
+  assert.deepEqual(json(root, install, env).agents[0].files, ['write ' + path])
+  assert.equal(json(root, ['memory', 'hooks', 'status'], env).agents.codex.installed, true)
+  json(root, ['memory', 'hooks', 'uninstall', '--agent', 'codex'], env)
+  assert.equal(realpathSync(link), path)
+  assert.equal(readFileSync(path, 'utf8'), original)
+  rmSync(link)
+  const other = join(home, 'other.json')
+  writeFileSync(other, original)
+  symlinkSync(other, link)
+  assert.match(json(root, install, { ...env, expected: 1 }).errors[0].message, /symbolic link/)
+  assert.equal(readFileSync(other, 'utf8'), original)
+
+  // When arnstack created the shared file, uninstall keeps it so the linked profile can reinstall.
+  rmSync(link)
+  rmSync(path)
+  symlinkSync('../.codex/hooks.json', link)
+  const linkedHome = join(root, 'linked home')
+  symlinkSync(home, linkedHome)
+  const alias = { extraEnv: { ...env.extraEnv, HOME: linkedHome } }
+  assert.deepEqual(json(root, [...install, '--dry-run'], alias).agents[0].files, ['write ' + join(linkedHome, '.codex/hooks.json')])
+  json(root, install, alias)
+  assert.equal(json(root, ['memory', 'hooks', 'status'], env).agents.codex.created, true)
+  json(root, ['memory', 'hooks', 'uninstall', '--agent', 'codex'], env)
+  assert.ok(!existsSync(join(store, 'runtime')))
+  assert.equal(realpathSync(link), path)
+  assert.deepEqual(JSON.parse(readFileSync(path, 'utf8')), {})
+  assert.deepEqual(json(root, install, env).agents[0].files, ['write ' + path])
+
+  // Arnstack commands copied into config.toml would run twice, so install warns.
+  const config = join(home, 'profile/config.toml')
+  const command = JSON.parse(readFileSync(path, 'utf8')).hooks.Stop[0].hooks[0].command
+  writeFileSync(config, `# command = ${JSON.stringify(command)}\n`)
+  assert.equal(json(root, install, env).warnings, undefined)
+  writeFileSync(config, `[[hooks.Stop]]\n[[hooks.Stop.hooks]]\ntype = "command"\ncommand = ${JSON.stringify(command)}\n`)
+  assert.match(run(root, ['install', 'review', '--agent', 'codex', '--memory'], env).stderr, /twice/)
+  writeFileSync(config, `[[hooks.Stop.hooks]]\ncommand = '''\n${command.replace(/^node/, '"/custom/node"')}'''\n`)
+  assert.match(json(root, install, env).warnings[0], /twice/)
+})
+
+test('uninstall keeps another profile running and removes only files it created', t => {
+  const { home, root, store, json } = fixture(t, { agents: ['profile'] })
+  const env = { extraEnv: { CLAUDE_CONFIG_DIR: join(home, 'profile') } }
+  const settings = join(home, 'profile/settings.json')
+  const original = '{"hooks":{}}\n'
+  writeFileSync(settings, original)
+  const hooks = (action, options) => json(root, ['memory', 'hooks', action, '--agent', 'claude'], options)
+  hooks('install')
+  hooks('install', env)
+  hooks('uninstall', env)
+  assert.equal(readFileSync(settings, 'utf8'), original)
+  assert.ok(existsSync(join(store, 'runtime/memory-hook.mjs')))
+  assert.equal(hooks('status').agents.claude.installed, true)
+  hooks('uninstall')
+  assert.ok(!existsSync(join(home, '.claude/settings.json')))
+  assert.ok(!existsSync(join(store, 'runtime')))
 })
 
 test('installed Antigravity hooks learn once per turn and preserve other definitions', t => {

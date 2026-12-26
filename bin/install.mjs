@@ -1,9 +1,25 @@
 import { getSupportedAgents, installSkills, listSkills, resolveSource } from 'skills'
-import { existsSync, lstatSync, readdirSync, readFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
+import { acquireFileLock } from '../skills/orchestrator/scripts/memory-store.mjs'
+import { resources, standalone } from './skill-files.mjs'
 
-export const defaultAgents = ['codex', 'claude-code', 'antigravity-cli']
+const defaultAgents = ['codex', 'claude-code', 'antigravity-cli']
+const supported = new Map(getSupportedAgents().map(agent => [agent.id, agent]))
+export const agentNames = new Map([...supported.keys()].map(id => [id, id]))
+for (const [alias, id] of Object.entries({ claude: 'claude-code', gemini: 'gemini-cli', kiro: 'kiro-cli', agy: 'antigravity-cli' })) {
+  if (supported.has(id) && !agentNames.has(alias)) agentNames.set(alias, id)
+}
+
+export function installAgents(names = defaultAgents) {
+  return [...new Set(names.map(name => {
+    if (!agentNames.has(name)) throw Error(`Unknown agent: ${name}. Run arnstack --list-agents.`)
+    return agentNames.get(name)
+  }))]
+}
+
 const conflictModes = ['skip', 'rename', 'overwrite']
 const prefixPattern = /^[a-z0-9][a-z0-9-]*$/
 const arnstackSourcePattern = /(^|[\\/])(fossasia\/arnstack|ArnavBallinCode\/arnstack)([\\/]|$)|(^|[\\/])arnstack([\\/]skills)?$/i
@@ -21,7 +37,10 @@ function readJson(path) {
 export function isArnstackSource(sourceValue, currentSource) {
   if (typeof sourceValue !== 'string' || !sourceValue) return false
   if (currentSource && resolve(sourceValue) === resolve(currentSource)) return true
-  return arnstackSourcePattern.test(sourceValue)
+  if (arnstackSourcePattern.test(sourceValue)) return true
+  // npm link records the checkout's actual directory, which can have any name.
+  return isAbsolute(sourceValue) && basename(sourceValue) === 'skills' &&
+    readJson(join(dirname(sourceValue), 'package.json'))?.name === 'arnstack'
 }
 
 function lockEntries(cwd, scope) {
@@ -35,7 +54,6 @@ function lockEntries(cwd, scope) {
 function agentSkillDirs(cwd, scope, targetAgents) {
   const dirs = new Set()
   dirs.add(scope === 'global' ? join(homedir(), '.agents', 'skills') : join(cwd, '.agents', 'skills'))
-  const supported = new Map(getSupportedAgents().map(agent => [agent.id, agent]))
   for (const id of targetAgents) {
     const info = supported.get(id)
     if (!info) continue
@@ -45,13 +63,29 @@ function agentSkillDirs(cwd, scope, targetAgents) {
   return [...dirs]
 }
 
+// A lock entry covers a name across agents. A different agent can still have
+// its own copy of that name, so check each destination before replacing it.
+function hasArnstackMetadata(dir) {
+  try {
+    const path = join(dir, 'SKILL.md')
+    const stat = lstatSync(path)
+    if (!stat.isFile() || stat.size > 1024 * 1024) return false
+    const front = readFileSync(path, 'utf8').match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n/)?.[1]
+    return /^  author: ArnavBallinCode$/m.test(front)
+  } catch {
+    return false
+  }
+}
+
 async function detectExisting(cwd, scope, targetAgents, source) {
   const locks = lockEntries(cwd, scope)
   const existing = new Map()
+  const local = scope === 'global' ? 'user' : 'project'
   const classify = name => {
     const entry = locks[name]
-    if (!entry) return scope === 'global' ? 'user' : 'project'
-    return isArnstackSource(entry.source, source) ? 'arnstack' : 'external'
+    if (!entry) return local
+    const from = entry.sourceType === 'local' && typeof entry.source === 'string' ? resolve(cwd, entry.source) : entry.source
+    return isArnstackSource(from, source) ? 'arnstack' : 'external'
   }
 
   if (existsSync(cwd)) {
@@ -70,18 +104,26 @@ async function detectExisting(cwd, scope, targetAgents, source) {
 
   for (const dir of agentSkillDirs(cwd, scope, targetAgents)) {
     if (!existsSync(dir)) continue
-    let entries = []
-    try { entries = readdirSync(dir, { withFileTypes: true }) } catch { continue }
+    // Probe the lowercase install path so Review also protects review on case-insensitive volumes.
+    let entries
+    try { entries = new Set(readdirSync(dir)) } catch { continue }
     for (const entry of entries) {
-      if (entry.name.startsWith('.') || (!entry.isDirectory() && !entry.isSymbolicLink())) continue
-      const full = join(dir, entry.name)
+      const name = entry.toLowerCase()
+      if (name.startsWith('.') || (entry !== name && entries.has(name))) continue
+      const full = join(dir, entry)
       try {
-        if (!readdirSync(full).length) continue
-      } catch {
+        if (!readdirSync(join(dir, name)).length) continue
+      } catch (error) {
+        // Only a dangling link is safe to replace. A file or unreadable directory may be personal.
+        if (error.code !== 'ENOENT') existing.set(name, { name, path: full, owner: local })
         continue
       }
-      if (!existing.has(entry.name)) {
-        existing.set(entry.name, { name: entry.name, path: full, owner: classify(entry.name) })
+      const hit = existing.get(name)
+      const owner = hit?.owner ?? classify(name)
+      if (owner === 'arnstack' && !hasArnstackMetadata(full)) {
+        existing.set(name, { name, path: full, owner: local })
+      } else if (!hit) {
+        existing.set(name, { name, path: full, owner })
       }
     }
   }
@@ -99,6 +141,10 @@ export async function listBundledSkills(source) {
 }
 
 export async function planSkillInstall({ source, cwd, scope, requestedSkills, agents, onConflict = 'skip', prefix }) {
+  const projectOnly = agents.filter(id => !supported.get(id)?.globalSkillsDir)
+  if (scope === 'global' && projectOnly.length) {
+    throw Error(`Use --project to install skills for ${projectOnly.join(', ')}. These agents have no global skills directory.`)
+  }
   if (!conflictModes.includes(onConflict)) {
     throw Error(`Choose --on-conflict from ${conflictModes.join(', ')}.`)
   }
@@ -116,7 +162,7 @@ export async function planSkillInstall({ source, cwd, scope, requestedSkills, ag
 
   const selected = requestedSkills?.length
     ? requestedSkills.map(name => {
-      if (!available.includes(name)) throw Error(`Unknown skill: ${name}`)
+      if (!available.includes(name)) throw Error(`Unknown skill: ${name}. Run arnstack --list.`)
       return name
     })
     : available
@@ -159,11 +205,97 @@ export async function planSkillInstall({ source, cwd, scope, requestedSkills, ag
   return { selected, install, rename, collisions, skipped, onConflict, ...(prefix && { prefix }) }
 }
 
+// An interrupted cache cleanup can leave the directory but remove a helper.
+function matchesBundle(root, files) {
+  try {
+    if (!lstatSync(root).isDirectory()) return false
+    let count = 0
+    for (const entry of readdirSync(root, { recursive: true, withFileTypes: true })) {
+      if (entry.isDirectory()) continue
+      const path = join(entry.parentPath, entry.name)
+      const expected = files.get(relative(root, path))
+      if (!entry.isFile() || !expected || !readFileSync(path).equals(expected.bytes)) return false
+      if (process.platform !== 'win32' && (lstatSync(path).mode & 0o100) !== (expected.mode & 0o100)) return false
+      count++
+    }
+    return count === files.size
+  } catch {
+    return false
+  }
+}
+
+// Give the Skills installer the final files up front so its copies, links and
+// lockfile hashes agree. Keep the source available for subsequent restores.
+function installSource(source, plan) {
+  const dirs = readdirSync(source, { withFileTypes: true })
+    .filter(item => item.isDirectory() && !item.name.startsWith('.'))
+  // In a complete install all sibling links already resolve as written.
+  if (plan.install.length === dirs.length && !Object.keys(plan.rename).length) return source
+  // Read each skill's files only when a selected skill links to it.
+  const names = new Set(dirs.map(({ name }) => name))
+  const loaded = new Map()
+  const catalog = {
+    has: name => names.has(name),
+    get: name => {
+      if (!loaded.has(name)) loaded.set(name, resources(join(source, name)))
+      return loaded.get(name)
+    },
+  }
+  const files = new Map()
+  const skills = join('arnstack', 'skills')
+  let bundled = false
+  for (const name of plan.install.toSorted()) {
+    const skill = standalone(name, catalog)
+    for (const [path, [data, mode]] of Object.entries(skill)) {
+      if (path.startsWith('references/related/')) bundled = true
+      let bytes = data
+      if (plan.rename[name] && path === 'agents/openai.yaml') {
+        const prompt = data.toString().replace(/\$[\w-]+/g, token => token === '$' + name ? '$' + plan.rename[name] : token)
+        bytes = Buffer.from(prompt)
+        bundled = true
+      }
+      files.set(join(skills, name, path), { bytes, mode })
+    }
+  }
+  if (!bundled) return source
+  const hash = createHash('sha256')
+  for (const [path, { bytes, mode }] of files) hash.update(JSON.stringify([path, mode, bytes.length])).update(bytes)
+  const cache = join(homedir(), '.cache', 'arnstack')
+  const root = join(cache, hash.digest('hex'))
+  if (!matchesBundle(root, files)) {
+    mkdirSync(cache, { recursive: true })
+    const temp = mkdtempSync(join(cache, 'skills-'))
+    try {
+      for (const [path, { bytes, mode }] of files) {
+        const target = join(temp, 'new', path)
+        mkdirSync(dirname(target), { recursive: true })
+        writeFileSync(target, bytes, { mode })
+      }
+      // Recheck under the lock so a second repair never moves a valid bundle out from under readers.
+      const unlock = acquireFileLock(root, 10_000, 'skill cache')
+      try {
+        if (!matchesBundle(root, files)) {
+          if (lstatSync(root, { throwIfNoEntry: false })) renameSync(root, join(temp, 'old'))
+          renameSync(join(temp, 'new'), root)
+        }
+      } catch (error) {
+        // Another process may already have published this exact bundle.
+        if (!matchesBundle(root, files)) throw error
+      } finally {
+        unlock()
+      }
+    } finally {
+      rmSync(temp, { recursive: true, force: true })
+    }
+  }
+  return join(root, skills)
+}
+
 export async function executeSkillInstall({ source, cwd, scope, agents, plan }) {
   if (!plan.install.length) {
     return { installed: [], skipped: plan.skipped, failed: [], collisions: plan.collisions }
   }
-  const result = await installSkills(source, {
+  const result = await installSkills(installSource(source, plan), {
     cwd,
     scope,
     skills: plan.install,

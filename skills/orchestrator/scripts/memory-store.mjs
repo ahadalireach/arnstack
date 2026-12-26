@@ -5,7 +5,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
 import {
   appendFileSync, closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync,
-  renameSync, rmSync, statSync, writeFileSync,
+  readdirSync, renameSync, rmdirSync, rmSync, unlinkSync, writeFileSync,
 } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, join, parse, sep } from 'node:path'
@@ -92,63 +92,74 @@ function alive(pid) {
 // owner file for more than 3 s (a writer that crashed between creating the lock and naming itself).
 // A lock whose owner is alive is kept regardless of age, up to one hour, which only guards against a
 // reused process id. An owner file that cannot be read for another reason is inconclusive and kept.
-// Stale locks are taken over by renaming them away, so two waiters cannot both break the same lock.
+// Each owner has a unique filename. A delayed waiter can remove only the marker it observed.
 // Hooks never wait long: after maxWait the write is skipped (fail open) rather than stalling the agent.
 const ownerless = 3000
 const ceiling = 60 * 60 * 1000
 
-function lockIsStale(lock) {
-  const stat = statSync(lock)
-  const age = Date.now() - stat.mtimeMs
-  if (!stat.isDirectory()) return true
-  if (age > ceiling) return true
-  let text
-  try {
-    text = readFileSync(join(lock, 'owner'), 'utf8')
-  } catch (error) {
-    return error.code === 'ENOENT' && age > ownerless
+function release(lock, marker) {
+  try { unlinkSync(join(lock, marker)) } catch (error) {
+    if (error.code === 'ENOENT') return
+    throw error
   }
-  let owner
-  try { owner = JSON.parse(text) } catch { return false }
-  return !alive(owner?.pid)
-}
-function acquire(lock, maxWait) {
-  const token = randomUUID()
-  const started = Date.now()
-  for (let attempt = 0; ; attempt++) {
-    try {
-      mkdirSync(lock, { mode: 0o700 })
-      try { writeFileSync(join(lock, 'owner'), JSON.stringify({ pid: process.pid, token, at: Date.now() })) } catch {}
-      return token
-    } catch (error) {
-      if (error.code !== 'EEXIST') throw error
-      let stale = false
-      // If the lock cannot be inspected (it may have just been released), treat it as busy for this round.
-      try { stale = lockIsStale(lock) } catch {}
-      if (stale) {
-        const grave = lock + '.stale-' + token
-        try { renameSync(lock, grave); rmSync(grave, { recursive: true, force: true }) } catch {}
-        continue
-      }
-      if (Date.now() - started > maxWait) throw Error('Arnstack memory is busy. Try again.')
-      pause(4 + Math.min(attempt, 16))
-    }
+  // Never remove a directory that now contains another writer's marker.
+  try { rmdirSync(lock) } catch (error) {
+    if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes(error.code)) throw error
   }
 }
 
-function release(lock, token) {
-  try {
-    const owner = JSON.parse(readFileSync(join(lock, 'owner'), 'utf8'))
-    if (owner.token !== token) return
-  } catch {}
-  rmSync(lock, { recursive: true, force: true })
+function recoverLock(lock) {
+  const stat = lstatSync(lock)
+  if (!stat.isDirectory()) return unlinkSync(lock)
+  const markers = readdirSync(lock)
+  if (!markers.length && Date.now() - stat.mtimeMs > ownerless) return rmdirSync(lock)
+  for (const marker of markers) {
+    const match = /^owner-(\d+)-[a-f0-9-]{36}$/.exec(marker)
+    if (!match && marker !== 'owner') continue
+    const path = join(lock, marker)
+    const file = lstatSync(path)
+    if (!file.isFile()) continue
+    if (Date.now() - file.mtimeMs <= ceiling) {
+      // Earlier versions wrote a JSON file named "owner".
+      const pid = match ? Number(match[1]) : JSON.parse(readFileSync(path, 'utf8'))?.pid
+      if (alive(pid)) continue
+    }
+    release(lock, marker)
+  }
+}
+
+export function acquireFileLock(path, maxWait, resource = 'memory') {
+  const lock = path + '.lock'
+  const marker = `owner-${process.pid}-${randomUUID()}`
+  const started = Date.now()
+  for (let attempt = 0; ; attempt++) {
+    let cleanup = false
+    try {
+      mkdirSync(lock, { mode: 0o700 })
+      writeFileSync(join(lock, marker), '', { flag: 'wx' })
+      cleanup = true
+      // A waiter recovering an empty directory can race the gap between mkdir and write.
+      const entries = readdirSync(lock)
+      if (entries.length === 1 && entries[0] === marker) {
+        cleanup = false
+        return () => release(lock, marker)
+      }
+    } catch (error) {
+      if (error.code !== 'EEXIST' && error.code !== 'ENOENT') throw error
+      // An unreadable or concurrently released lock is inconclusive. Retry within the deadline.
+      try { recoverLock(lock) } catch {}
+    } finally {
+      if (cleanup) release(lock, marker)
+    }
+    if (Date.now() - started > maxWait) throw Error(`Arnstack ${resource} is busy. Try again.`)
+    pause(4 + Math.min(attempt, 16))
+  }
 }
 
 export function updateJson(dir, name, transform, fallback = {}, { maxWait = Number(process.env.ARNSTACK_LOCK_WAIT_MS) || 1500 } = {}) {
   ensureDir(dir)
   const path = join(dir, name)
-  const lock = path + '.lock'
-  const token = acquire(lock, maxWait)
+  const unlock = acquireFileLock(path, maxWait)
   const temp = path + '.' + randomUUID()
   try {
     const current = readJson(path, fallback)
@@ -159,7 +170,7 @@ export function updateJson(dir, name, transform, fallback = {}, { maxWait = Numb
     return next
   } finally {
     rmSync(temp, { force: true })
-    release(lock, token)
+    unlock()
   }
 }
 

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { spawnSync, execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, mkdirSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, mkdirSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import test from 'node:test'
@@ -81,6 +81,60 @@ test('list and rejected project requests do not install any skills', t => {
   }
   assert.ok(!existsSync(join(home, '.agents/skills')))
   assert.ok(!existsSync(join(root, '.agents')))
+})
+
+test('named installs validate selections before writing and keep a prefixed workflow self-contained', t => {
+  const { root, home, run } = fixture(t)
+  const agents = run(root, '--list-agents')
+  assert.match(agents.stdout, /^claude-code$/m)
+  for (const args of [['review', 'missing'], ['--skil', 'debug'], ['--skill'], ['--agent', 'typo'],
+    ['review', '--memory', '--no-memory'], ['--project', '--memory']]) {
+    assert.equal(run(root, 'install', ...args).status, 1, args.join(' '))
+  }
+  assert.deepEqual(readdirSync(home), [])
+  const preview = run(root, 'install', '--agent', 'codex', 'claude', 'review', '-s', 'debug', 'review', '--dry-run')
+  const plan = JSON.parse(preview.stdout)
+  assert.deepEqual(plan.agents, ['codex', 'claude-code'])
+  assert.deepEqual(plan.toInstall, ['review', 'debug'])
+  assert.deepEqual(readdirSync(home), [])
+
+  execFileSync('git', ['init', '-q', root])
+  const args = ['install', 'full-send', '--project', '--prefix', 'team-', '--yes']
+  const helper = 'references/related/file-pr/scripts/coderabbit.mjs'
+  for (let i = 0; i < 2; i++) {
+    const installed = run(root, ...args)
+    assert.equal(installed.status, 0, installed.stderr)
+    assert.match(installed.stdout, /Installed 1 skill/)
+    if (i === 0) {
+      // Simulate partial cache eviction before reinstalling from the same source.
+      const cache = join(home, '.cache/arnstack')
+      const [bundle] = readdirSync(cache)
+      rmSync(join(cache, bundle, 'arnstack/skills/full-send', helper))
+    }
+  }
+  assert.deepEqual(readdirSync(join(root, '.agents/skills')), ['team-full-send'])
+  assert.deepEqual(Object.keys(JSON.parse(read(join(root, 'skills-lock.json'))).skills), ['team-full-send'])
+  const dir = join(root, '.claude/skills/team-full-send')
+  assert.match(read(join(dir, 'agents/openai.yaml')), /\$team-full-send /)
+  assert.match(read(join(dir, 'SKILL.md')), /\(references\/related\/file-pr\/instructions.md\)/)
+  assert.ok(existsSync(join(dir, helper)))
+  const wait = join(dir, 'references/related/babysit-pr/scripts/pr-wait')
+  if (process.platform !== 'win32') assert.ok(statSync(wait).mode & 0o100)
+  assert.ok(!existsSync(join(home, '.arnstack')))
+})
+
+test('a Codex lock entry does not authorize overwriting a separate Claude skill', t => {
+  const { root, home, run } = fixture(t)
+  const claude = join(home, '.claude/skills/review')
+  mkdirSync(claude, { recursive: true })
+  const custom = '---\nname: review\ndescription: My own checks\n---\n'
+  writeFileSync(join(claude, 'SKILL.md'), custom)
+  assert.equal(run(root, 'install', 'review', '--agent', 'codex').status, 0)
+  const both = run(root, 'install', 'review', '--on-conflict', 'rename')
+  assert.equal(both.status, 0, both.stderr)
+  assert.equal(read(join(claude, 'SKILL.md')), custom)
+  assert.match(read(join(home, '.claude/skills/arnstack-review/SKILL.md')), /name: arnstack-review/)
+  assert.ok(!existsSync(join(home, '.codex/hooks.json')))
 })
 
 test('default install stays global, project install stays in the Git root', t => {
@@ -199,4 +253,36 @@ test('setup and install skip colliding project or user skills by default and sup
   assert.equal(globalInstall.status, 0, globalInstall.stderr + globalInstall.stdout)
   assert.equal(read(join(home, '.agents/skills/review/SKILL.md')), '# Personal review\n')
   assert.ok(existsSync(join(home, '.agents/skills/debug/SKILL.md')))
+})
+
+test('install reuses empty folders and broken links while protecting personal files', t => {
+  const { root, home, run } = fixture(t)
+  const app = join(root, 'repo')
+  mkdirSync(join(home, '.agents/skills/review'), { recursive: true })
+  symlinkSync(join(root, 'missing'), join(home, '.agents/skills/debug'))
+  const personal = join(home, '.agents/skills/test')
+  writeFileSync(personal, 'keep me')
+  const mixedCase = join(home, '.agents/skills/Build')
+  mkdirSync(mixedCase)
+  writeFileSync(join(mixedCase, 'SKILL.md'), 'personal build')
+  mkdirSync(join(home, '.claude'), { recursive: true })
+  writeFileSync(join(home, '.claude/skills'), 'not a folder\n')
+  mkdirSync(app)
+
+  const preview = run(app, 'install', 'review', 'debug', '--agent', 'codex', 'claude-code', '--dry-run')
+  assert.equal(preview.status, 0, preview.stderr)
+  assert.deepEqual(JSON.parse(preview.stdout).collisions, [])
+  const build = JSON.parse(run(app, 'install', 'build', '--agent', 'codex', '--dry-run').stdout)
+  if (existsSync(join(home, '.agents/skills/build'))) assert.equal(build.collisions[0].path, mixedCase)
+  else assert.deepEqual(build.collisions, [])
+  const installed = run(app, 'install', 'review', 'debug', 'test', 'build', '--agent', 'codex', '--yes')
+  assert.equal(installed.status, 0, installed.stderr + installed.stdout)
+  assert.ok(existsSync(join(home, '.agents/skills/review/SKILL.md')))
+  assert.ok(existsSync(join(home, '.agents/skills/debug/SKILL.md')))
+  assert.equal(read(personal), 'keep me')
+  assert.equal(read(join(mixedCase, 'SKILL.md')), 'personal build')
+  const partial = run(app, 'install', 'review', '--agent', 'codex', 'claude')
+  assert.equal(partial.status, 1)
+  assert.match(partial.stderr, /claude-code/)
+  assert.doesNotMatch(partial.stdout, /Installed .* for .*claude-code/)
 })

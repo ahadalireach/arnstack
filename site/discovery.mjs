@@ -1,68 +1,23 @@
 import { createHash } from 'node:crypto'
 import { mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
-import { join, posix } from 'node:path'
+import { join } from 'node:path'
 import { zipSync } from 'fflate'
 import { parse } from 'yaml'
+import { resources, standalone } from '../bin/skill-files.mjs'
 
 const indexPath = '.well-known/agent-skills'
 const read = path => readFileSync(path, 'utf8')
 
-// Keep each download self-contained, including upstream license notices.
-// Only ship skill resources, never local dotfiles, caches or symlinks.
-function resources(root, prefix = '') {
-  const files = {}
-  for (const item of readdirSync(join(root, prefix), { withFileTypes: true })) {
-    if (item.name.startsWith('.') || item.name === '__pycache__') continue
-    const path = prefix + item.name
-    if (item.isDirectory() && ['scripts', 'agents', 'references', 'assets'].includes(item.name)) {
-      Object.assign(files, resources(root, path + '/'))
-    } else if (item.isFile() && /(?:^SKILL\.md$|^scripts\/pr-wait$|\.(?:md|mjs|py|yaml|txt)$)/.test(path)) {
-      const mode = path === 'scripts/pr-wait' ? 0o755 : 0o644
-      files[path] = [readFileSync(join(root, path)), { os: 3, attrs: (0o100000 | mode) << 16 }]
-    } else {
-      throw Error('Unexpected skill resource: ' + join(root, path))
-    }
-  }
-  return files
-}
-
-// Keep exactly one SKILL.md. A linked skill is supporting material, not a
-// second installation. A Set also terminates cycles such as plan ↔ orchestrator.
-function standalone(name, catalog) {
-  const included = new Set([name])
-  const files = {}
-  const destination = (owner, path) => owner === name ? path :
-    'references/related/' + owner + '/' + (path === 'SKILL.md' ? 'instructions.md' : path)
-
-  for (const owner of included) {
-    for (const [path, [bytes, options]] of Object.entries(catalog.get(owner))) {
-      const output = destination(owner, path)
-      if (Object.hasOwn(files, output)) throw Error('Duplicate skill resource: ' + output)
-      if (!path.endsWith('.md')) {
-        files[output] = [bytes, options]
-        continue
-      }
-      const text = bytes.toString().replace(/\]\(([^#:)]+)(#[^)]*)?\)/g, (_, link, anchor = '') => {
-        const target = posix.join(owner, posix.dirname(path), link)
-        const [skill, ...parts] = target.split('/')
-        const file = parts.join('/')
-        if (!catalog.has(skill) || !Object.hasOwn(catalog.get(skill), file)) {
-          throw Error('Missing skill link in ' + owner + '/' + path + ': ' + link)
-        }
-        included.add(skill)
-        return '](' + posix.relative(posix.dirname(output), destination(skill, file)) + anchor + ')'
-      })
-      files[output] = [Buffer.from(text), options]
-    }
-  }
-  return files
+function zipFiles(files) {
+  return Object.fromEntries(Object.entries(files).map(([path, [bytes, mode]]) =>
+    [path, [bytes, { os: 3, attrs: (0o100000 | mode) << 16 }]]))
 }
 
 export function buildDiscovery({ output, base, repo, pages }) {
   const dir = join(output, indexPath)
   mkdirSync(dir, { recursive: true })
   const notice = read('NOTICE.md').replace(/\]\((skills|test)\//g, '](' + repo + '/blob/main/$1/')
-  const notices = { LICENSE: readFileSync('LICENSE'), 'NOTICE.md': Buffer.from(notice), licenses: resources('licenses') }
+  const notices = { LICENSE: readFileSync('LICENSE'), 'NOTICE.md': Buffer.from(notice), licenses: zipFiles(resources('licenses')) }
   const catalog = new Map()
   const skills = readdirSync('skills', { withFileTypes: true }).filter(item => item.isDirectory() && !item.name.startsWith('.')).map(({ name }) => {
     const root = join('skills', name)
@@ -74,7 +29,7 @@ export function buildDiscovery({ output, base, repo, pages }) {
     catalog.set(name, resources(root))
     return { name, description: front.description }
   }).map(({ name, description }) => {
-    const archive = zipSync({ ...standalone(name, catalog), ...notices }, { mtime: new Date(2000, 0, 1) })
+    const archive = zipSync({ ...zipFiles(standalone(name, catalog)), ...notices }, { mtime: new Date(2000, 0, 1) })
     const hash = createHash('sha256').update(archive).digest('hex')
     const url = name + '.zip'
     writeFileSync(join(dir, url), archive)

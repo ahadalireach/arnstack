@@ -11,9 +11,9 @@
 //   Gemini:  no post-compression event; hook context is HTML-escaped; hooks run only in trusted folders.
 import { createHash, randomUUID } from 'node:crypto'
 import { spawn } from 'node:child_process'
-import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 import {
@@ -487,9 +487,27 @@ export const hookCommand = (agent, event, node = 'node') => `${node === 'node' ?
 const isOurs = command => typeof command === 'string' && /arnstack[\\/]runtime[\\/]memory-hook\.mjs/.test(command)
 
 const home = () => homedir()
+// Alternate profiles sometimes link back to the standard settings file.
+// Only edit that known path, never a link's arbitrary destination.
+function profileSettings(override, dir, file) {
+  const standard = join(home(), dir, file)
+  if (!override) return { settings: standard }
+  const path = resolve(override, file)
+  try {
+    if (lstatSync(path).isSymbolicLink()) {
+      // A direct link can outlive a previous uninstall. Recreate only the known standard file.
+      const target = resolve(realpathSync(dirname(path)), readlinkSync(path))
+      if (target === standard || target === join(realpathSync(home()), dir, file) || realpathSync(path) === realpathSync(standard)) {
+        return { settings: standard, shared: true }
+      }
+    }
+  } catch {} // Missing or unreadable files go through the usual settings checks.
+  return { settings: path }
+}
+
 export const integrationTargets = () => ({
-  claude: { settings: join(process.env.CLAUDE_CONFIG_DIR || join(home(), '.claude'), 'settings.json') },
-  codex: { settings: join(process.env.CODEX_HOME || join(home(), '.codex'), 'hooks.json') },
+  claude: profileSettings(process.env.CLAUDE_CONFIG_DIR, '.claude', 'settings.json'),
+  codex: profileSettings(process.env.CODEX_HOME, '.codex', 'hooks.json'),
   gemini: { settings: join(home(), '.gemini', 'settings.json') },
   kiro: { hooks: join(home(), '.kiro', 'hooks', 'arnstack-memory.json'), steering: join(home(), '.kiro', 'steering', 'arnstack-memory.md') },
   antigravity: { hooks: join(home(), '.gemini', 'config', 'hooks.json'), rules: join(home(), '.gemini', 'GEMINI.md') },
@@ -683,31 +701,16 @@ export function refreshRuntimeIfStale() {
 }
 
 // When uninstalling leaves exactly what the pre-install backup holds, restore the backup's bytes (formatting included).
-function restoredText(path, next) {
+function restoredText(path, next, agent) {
   try {
     const backup = readFileSync(path + '.arnstack-backup', 'utf8')
-    return JSON.stringify(JSON.parse(backup)) === JSON.stringify(next) ? backup : null
+    const original = backup.trim() ? JSON.parse(backup) : {}
+    // Removing the last handler also drops empty event lists and the empty hooks object.
+    const clean = agent ? mergeHooks(original, agent, true) : original
+    return JSON.stringify(clean) === JSON.stringify(next) ? backup : null
   } catch {
     return null
   }
-}
-
-// True when config.toml defines hooks inline: a top-level hooks key or a [hooks…] table.
-export function tomlDefinesHooks(text) {
-  let table = ''
-  for (const raw of String(text).split(/\r?\n/)) {
-    const line = raw.replace(/#.*$/, '').trim()
-    const header = line.match(/^\[\[?\s*([^\]]+?)\s*\]\]?$/)
-    if (header) {
-      table = header[1].replace(/["']/g, '').replace(/\s+/g, '')
-      // Codex stores approvals for hooks.json under hooks.state.<key>.
-      if (table === 'hooks.state' || table.startsWith('hooks.state.')) continue
-      if (table === 'hooks' || table.startsWith('hooks.')) return true
-      continue
-    }
-    if (!table && /^["']?hooks["']?\s*(=|\.)/.test(line)) return true
-  }
-  return false
 }
 
 // Antigravity uses named definitions with direct handler arrays, unlike Gemini CLI.
@@ -732,27 +735,47 @@ function planAntigravityHooks(path, remove, node, created) {
   return [{ path, content: restoredText(path, next) ?? JSON.stringify(next, null, indent) + '\n', hooksCreated: !exists }]
 }
 
-function planAgent(agent, remove, node) {
-  const targets = integrationTargets()
+// Only Claude and Codex have independent profiles. Gemini keeps its original agent-wide record.
+function profileKey(agent, targets) {
+  if (agent !== 'claude' && agent !== 'codex') return
+  const path = targets[agent].settings
+  // The file itself may be gone by the time uninstall removes its record.
+  try { return join(realpathSync(dirname(path)), basename(path)) } catch { return path }
+}
+
+function activeInstall(integrations, agent, targets) {
+  const key = profileKey(agent, targets)
+  return key ? integrations[agent]?.profiles?.[key] : integrations[agent]
+}
+
+function planAgent(agent, remove, node, targets) {
   const changes = []
   const warnings = []
-  const previousInstall = asMap(readJson(join(globalDir(), 'integrations.json'), {}))[agent]
+  const previousInstall = activeInstall(asMap(readJson(join(globalDir(), 'integrations.json'), {})), agent, targets)
   const created = previousInstall?.created === true
+  // Codex loads hooks.json alongside inline hooks. Leave config.toml and its trust records alone.
   if (['claude', 'codex', 'gemini'].includes(agent)) {
     const path = targets[agent].settings
     const current = readUserJson(path)
     const next = mergeHooks(current.value, agent, remove, node)
     if (agent === 'codex' && !remove) {
-      const config = join(dirname(path), 'config.toml')
-      if (existsSync(config) && tomlDefinesHooks(readFileSync(config, 'utf8'))) {
-        throw Error(`${config} defines hooks inline. Move them to hooks.json, then install again.`)
+      const toml = join(process.env.CODEX_HOME || join(home(), '.codex'), 'config.toml')
+      let text = ''
+      try { text = readFileSync(toml, 'utf8') } catch {}
+      // Match the script and event even when the copied command uses a different Node executable.
+      const commands = Object.values(hookSpec('codex')).map(({ event }) => `${quote(hookScript())} codex ${event}`)
+      const lines = text.replace(/(=\s*(?:"""|'''))[ \t]*\r?\n/g, '$1').split(/\r?\n/)
+      if (lines.some(line => !/^\s*#/.test(line) && /(?:^|[{,])\s*["']?command["']?\s*=/.test(line) &&
+        commands.some(cmd => line.includes(cmd) || line.includes(JSON.stringify(cmd).slice(1, -1))))) {
+        warnings.push(`Codex may run the same memory hook twice. Check ${toml} for commands also present in ${path}.`)
       }
     }
     if (current.value.disableAllHooks === true) warnings.push(`${path} sets disableAllHooks, so these hooks will not run until it is removed.`)
     if (JSON.stringify(current.value) !== JSON.stringify(next)) {
-      // Removing our entries from a file arnstack created leaves "{}"; delete that file instead.
-      if (remove && created && !Object.keys(next).length) changes.push({ path, remove: true })
-      else changes.push({ path, content: restoredText(path, next) ?? JSON.stringify(next, null, current.indent) + '\n', created: !current.exists })
+      // Removing our entries from a file arnstack created leaves "{}"; delete that file instead,
+      // unless the active profile links to it and still needs it for a later install.
+      if (remove && created && !targets[agent].shared && !Object.keys(next).length) changes.push({ path, remove: true })
+      else changes.push({ path, content: (remove ? restoredText(path, next, agent) : null) ?? JSON.stringify(next, null, current.indent) + '\n', created: !current.exists })
     }
   } else if (agent === 'kiro') {
     if (remove) {
@@ -793,9 +816,9 @@ export function manageIntegrations(args) {
   const node = values.node ?? 'node'
   if (node !== 'node' && !/^([\\/]|[A-Za-z]:[\\/])/.test(node)) throw Error('Give --node as an absolute path to the node executable.')
 
+  const targets = integrationTargets()
   if (action === 'status') {
     const integrations = asMap(readJson(join(globalDir(), 'integrations.json'), {}))
-    const targets = integrationTargets()
     const detected = detectAgents()
     const report = {}
     for (const agent of Object.keys(targets)) {
@@ -810,20 +833,20 @@ export function manageIntegrations(args) {
           if (!installed && existsSync(targets.antigravity.rules)) installed = readFileSync(targets.antigravity.rules, 'utf8').includes(blockStart)
         }
       } catch {}
-      report[agent] = { installed, detected: detected.includes(agent), ...asMap(integrations[agent]) }
+      report[agent] = { installed, detected: detected.includes(agent), ...asMap(activeInstall(integrations, agent, targets)) }
     }
     return { runtime: existsSync(hookScript()) ? runtimeDir() : null, agents: report }
   }
 
   if (!['install', 'uninstall'].includes(action)) throw Error('Use memory hooks install|uninstall|status [--agent name] [--dry-run] [--node path].')
   const remove = action === 'uninstall'
-  const chosen = agents ?? (remove ? Object.keys(integrationTargets()) : detectAgents())
+  const chosen = agents ?? (remove ? Object.keys(targets) : detectAgents())
   const plan = []
   const errors = []
   const warnings = []
   for (const agent of [...new Set(chosen)]) {
     try {
-      const planned = planAgent(agent, remove, node)
+      const planned = planAgent(agent, remove, node, targets)
       plan.push({ agent, changes: planned.changes })
       warnings.push(...planned.warnings)
     } catch (error) {
@@ -839,39 +862,41 @@ export function manageIntegrations(args) {
   }
   if (values['dry-run']) return summary
   if (!remove && plan.length) installRuntime()
-  const created = {}
-  for (const { agent, changes } of plan) {
+  for (const { changes } of plan) {
     for (const change of changes) {
       if (change.remove) rmSync(change.path, { force: true })
       else writeUserFile(change.path, change.content, { mode: change.mode, backup: !change.own })
-      if (change.created) created[agent] = true
     }
   }
-  updateJson(globalDir(), 'integrations.json', current => {
+  const remaining = updateJson(globalDir(), 'integrations.json', current => {
     const next = asMap(current)
-    const targets = integrationTargets()
     for (const { agent, changes } of plan) {
-      if (remove) delete next[agent]
-      else {
-        next[agent] = {
-          installedAt: now(),
-          ...((changes.some(c => c.hooksCreated) || next[agent]?.hooksCreated) && { hooksCreated: true }),
-          ...((created[agent] || next[agent]?.created) && { created: true }),
-          ...(agent === 'kiro' && { steering: targets.kiro.steering }),
-        }
+      const path = profileKey(agent, targets)
+      const records = path ? asMap(next[agent]?.profiles) : next
+      const key = path ?? agent
+      if (remove) delete records[key]
+      else records[key] = {
+        installedAt: now(),
+        ...((changes.some(c => c.hooksCreated) || records[key]?.hooksCreated) && { hooksCreated: true }),
+        ...((changes.some(c => c.created) || records[key]?.created) && { created: true }),
+        ...(agent === 'kiro' && { steering: targets.kiro.steering }),
+      }
+      if (path) {
+        if (Object.keys(records).length) next[agent] = { profiles: records }
+        else delete next[agent]
       }
     }
     return next
   })
   // A clean uninstall also removes the backups taken at install time.
   if (remove && !errors.length) {
-    for (const path of [integrationTargets().claude.settings, integrationTargets().codex.settings, integrationTargets().gemini.settings,
-      integrationTargets().antigravity.hooks, integrationTargets().antigravity.rules]) {
+    for (const path of [targets.claude.settings, targets.codex.settings, targets.gemini.settings,
+      targets.antigravity.hooks, targets.antigravity.rules]) {
       if (plan.some(p => p.changes.some(c => c.path === path)) || !existsSync(path)) rmSync(path + '.arnstack-backup', { force: true })
     }
   }
   // Keep the runtime while any hook may still point at it.
-  if (remove && !errors.length) {
+  if (remove && !errors.length && !Object.values(remaining).some(record => record?.profiles)) {
     const left = manageIntegrations(['status']).agents
     if (!Object.values(left).some(a => a.installed)) rmSync(runtimeDir(), { recursive: true, force: true })
   }
