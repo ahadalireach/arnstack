@@ -1,4 +1,4 @@
-import { execFileSync, spawnSync } from 'node:child_process'
+import { execSync, spawnSync } from 'node:child_process'
 import { mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
@@ -39,7 +39,8 @@ async function latestVersion() {
   return version
 }
 
-const npmOptions = { cwd: homedir(), shell: process.platform === 'win32' }
+// Fixed command strings let Windows resolve npm.cmd without passing args to a shell.
+const npmOptions = { cwd: homedir() }
 const refreshSkills = 'To refresh skills, repeat your original install command with the same scope, agents, skills, prefix and --no-memory setting.'
 
 function canPrompt(args) {
@@ -49,7 +50,7 @@ function canPrompt(args) {
 
   // A checkout, npm link, npx or a project dependency must not replace a different CLI.
   try {
-    const root = execFileSync('npm', ['root', '-g'], {
+    const root = execSync('npm root -g', {
       ...npmOptions, encoding: 'utf8', timeout: 2000, stdio: ['ignore', 'pipe', 'ignore'],
     })
     return join(realpathSync(root.trim()), 'arnstack', 'bin') === import.meta.dirname
@@ -71,7 +72,7 @@ async function confirmUpdate() {
 
 function updateGlobalCli(current) {
   try {
-    execFileSync('npm', ['install', '-g', 'arnstack@latest'], { ...npmOptions, stdio: ['ignore', 2, 2] })
+    execSync('npm install -g arnstack@latest', { ...npmOptions, stdio: ['ignore', 2, 2] })
     const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
     if (semver.gt(version, current)) return version
   } catch {} // npm may fail or leave the installed version unchanged.

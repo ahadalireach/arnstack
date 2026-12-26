@@ -48,7 +48,7 @@ Restart your agent session and try `$debug Fix issue #42 and add a regression te
 
 The global CLI checks npm once a day. When it finds a newer version, it asks `Update the global CLI now? [y/N]` on each interactive run. Type `y` to update and run your command with the new version. Press Enter to continue with the current version and be asked again next time.
 
-Use `arnstack --version` to check the installed version. Set `NO_UPDATE_NOTIFIER=1` to skip update checks. CI and memory hooks skip them automatically.
+Use `arnstack --version` to check the installed version. Set `NO_UPDATE_NOTIFIER=1` to skip update checks. CI, memory hooks and commands with redirected stderr skip them automatically.
 
 [Using multiple projects and updating skills](https://fossasia.github.io/arnstack/quick-start/#use-multiple-projects)
 
