@@ -44,9 +44,11 @@ Restart your agent session and try `$debug Fix issue #42 and add a regression te
 | Different settings for one repo | `arnstack init --effort economy` inside that repo |
 | Only selected projects | Skip the global skills install. Run `arnstack setup` in each chosen repo. |
 | One project without a global CLI | `npx --yes arnstack setup` |
-| Update global CLI and skills | `npm install -g arnstack@latest && arnstack install --global` |
+| Update global CLI and skills | Run `npm install -g arnstack@latest`, then repeat your original skills command with the same agents, scope, skills, prefix and memory options. |
 
-Run `arnstack --version` to see the installed CLI version. Interactive commands check npm for updates, cache successful checks for 24 hours and show a reminder on stderr whenever a newer version is available. Set `NO_UPDATE_NOTIFIER=1` to skip the check and reminder. CI, memory hooks and commands with redirected stderr skip both automatically.
+The global CLI checks npm once a day. When it finds a newer version, it asks `Update the global CLI now? [y/N]` on each interactive run. Type `y` to update and run your command with the new version. Press Enter to continue with the current version and be asked again next time.
+
+Use `arnstack --version` to check the installed version. Set `NO_UPDATE_NOTIFIER=1` to skip update checks. CI and memory hooks skip them automatically.
 
 [Using multiple projects and updating skills](https://fossasia.github.io/arnstack/quick-start/#use-multiple-projects)
 

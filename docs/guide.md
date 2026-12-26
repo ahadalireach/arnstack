@@ -61,14 +61,13 @@ npx --yes arnstack setup
 
 ### Update your skills
 
-For a global install, update the CLI and reinstall the skills once, then restart affected agent sessions:
+When a newer version is available, the global npm CLI shows both versions and asks `Update the global CLI now? [y/N]`. Type `y` to run `npm install -g arnstack@latest` and continue your command with the updated CLI. Press Enter or type `n` to keep using your current version. The offer appears on each interactive run until you update.
 
-```sh
-npm install -g arnstack@latest
-arnstack install --global
-```
+If your CLI predates the prompt, update it manually with `npm install -g arnstack@latest`. For a one-off run, use `npx --yes arnstack@latest` in place of `arnstack`.
 
-For project-only installs, run `arnstack setup` (or `npx --yes arnstack@latest setup`) in each selected project. Preserve any custom changes before replacing matching skills.
+Arnstack caches successful npm checks for 24 hours. Set `NO_UPDATE_NOTIFIER=1` to skip checks and notices. CI, memory hooks and commands with redirected stderr already skip them. Piped commands, dry runs and commands with `--yes`, `--json` or `--compact` can show a notice on stderr but never wait for an update decision.
+
+Refresh skills by repeating your original command in the same scope. Keep your agent, skill, prefix and memory options. For example, if you installed only Learn for Codex without hooks, use `arnstack install --global --agent codex --skill learn --no-memory`. Omitting those options selects the defaults and can enable memory hooks. Preview with `--dry-run`, preserve custom edits and restart affected sessions. Repeat project installs in each selected project.
 
 ### Ask your agent
 
