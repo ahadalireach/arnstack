@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { spawnSync, execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, mkdirSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, mkdirSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import test from 'node:test'
@@ -81,6 +81,53 @@ test('list and rejected project requests do not install any skills', t => {
   }
   assert.ok(!existsSync(join(home, '.agents/skills')))
   assert.ok(!existsSync(join(root, '.agents')))
+})
+
+test('named installs validate selections before writing and keep a prefixed workflow self-contained', t => {
+  const { root, home, run } = fixture(t)
+  const agents = run(root, '--list-agents')
+  assert.match(agents.stdout, /^claude-code$/m)
+  for (const args of [['review', 'missing'], ['--skil', 'debug'], ['--skill'], ['--agent', 'typo'],
+    ['review', '--memory', '--no-memory'], ['--project', '--memory']]) {
+    assert.equal(run(root, 'install', ...args).status, 1, args.join(' '))
+  }
+  assert.deepEqual(readdirSync(home), [])
+  const preview = run(root, 'install', '--agent', 'codex', 'claude', 'review', '-s', 'debug', 'review', '--dry-run')
+  const plan = JSON.parse(preview.stdout)
+  assert.deepEqual(plan.agents, ['codex', 'claude-code'])
+  assert.deepEqual(plan.toInstall, ['review', 'debug'])
+  assert.deepEqual(readdirSync(home), [])
+
+  execFileSync('git', ['init', '-q', root])
+  const args = ['install', 'full-send', '--project', '--prefix', 'team-', '--yes']
+  for (let i = 0; i < 2; i++) {
+    const installed = run(root, ...args)
+    assert.equal(installed.status, 0, installed.stderr)
+    assert.match(installed.stdout, /Installed 1 skill/)
+  }
+  assert.deepEqual(readdirSync(join(root, '.agents/skills')), ['team-full-send'])
+  assert.deepEqual(Object.keys(JSON.parse(read(join(root, 'skills-lock.json'))).skills), ['team-full-send'])
+  const dir = join(root, '.claude/skills/team-full-send')
+  assert.match(read(join(dir, 'agents/openai.yaml')), /\$team-full-send /)
+  assert.match(read(join(dir, 'SKILL.md')), /\(references\/related\/file-pr\/instructions.md\)/)
+  assert.ok(existsSync(join(dir, 'references/related/file-pr/scripts/coderabbit.mjs')))
+  const wait = join(dir, 'references/related/babysit-pr/scripts/pr-wait')
+  if (process.platform !== 'win32') assert.ok(statSync(wait).mode & 0o100)
+  assert.ok(!existsSync(join(home, '.arnstack')))
+})
+
+test('a Codex lock entry does not authorize overwriting a separate Claude skill', t => {
+  const { root, home, run } = fixture(t)
+  const claude = join(home, '.claude/skills/review')
+  mkdirSync(claude, { recursive: true })
+  const custom = '---\nname: review\ndescription: My own checks\n---\n'
+  writeFileSync(join(claude, 'SKILL.md'), custom)
+  assert.equal(run(root, 'install', 'review', '--agent', 'codex').status, 0)
+  const both = run(root, 'install', 'review', '--on-conflict', 'rename')
+  assert.equal(both.status, 0, both.stderr)
+  assert.equal(read(join(claude, 'SKILL.md')), custom)
+  assert.match(read(join(home, '.claude/skills/arnstack-review/SKILL.md')), /name: arnstack-review/)
+  assert.ok(!existsSync(join(home, '.codex/hooks.json')))
 })
 
 test('default install stays global, project install stays in the Git root', t => {

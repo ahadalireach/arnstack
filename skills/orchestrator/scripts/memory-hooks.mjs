@@ -487,9 +487,21 @@ export const hookCommand = (agent, event, node = 'node') => `${node === 'node' ?
 const isOurs = command => typeof command === 'string' && /arnstack[\\/]runtime[\\/]memory-hook\.mjs/.test(command)
 
 const home = () => homedir()
+// Alternate profiles sometimes link back to the standard settings file.
+// Only edit that known path, never a link's arbitrary destination.
+function profileSettings(override, dir, file) {
+  const standard = join(home(), dir, file)
+  if (!override) return standard
+  const path = join(override, file)
+  try {
+    if (lstatSync(path).isSymbolicLink() && realpathSync(path) === realpathSync(standard)) return standard
+  } catch {} // Missing or unreadable files go through the usual settings checks.
+  return path
+}
+
 export const integrationTargets = () => ({
-  claude: { settings: join(process.env.CLAUDE_CONFIG_DIR || join(home(), '.claude'), 'settings.json') },
-  codex: { settings: join(process.env.CODEX_HOME || join(home(), '.codex'), 'hooks.json') },
+  claude: { settings: profileSettings(process.env.CLAUDE_CONFIG_DIR, '.claude', 'settings.json') },
+  codex: { settings: profileSettings(process.env.CODEX_HOME, '.codex', 'hooks.json') },
   gemini: { settings: join(home(), '.gemini', 'settings.json') },
   kiro: { hooks: join(home(), '.kiro', 'hooks', 'arnstack-memory.json'), steering: join(home(), '.kiro', 'steering', 'arnstack-memory.md') },
   antigravity: { hooks: join(home(), '.gemini', 'config', 'hooks.json'), rules: join(home(), '.gemini', 'GEMINI.md') },
@@ -692,24 +704,6 @@ function restoredText(path, next) {
   }
 }
 
-// True when config.toml defines hooks inline: a top-level hooks key or a [hooks…] table.
-export function tomlDefinesHooks(text) {
-  let table = ''
-  for (const raw of String(text).split(/\r?\n/)) {
-    const line = raw.replace(/#.*$/, '').trim()
-    const header = line.match(/^\[\[?\s*([^\]]+?)\s*\]\]?$/)
-    if (header) {
-      table = header[1].replace(/["']/g, '').replace(/\s+/g, '')
-      // Codex stores approvals for hooks.json under hooks.state.<key>.
-      if (table === 'hooks.state' || table.startsWith('hooks.state.')) continue
-      if (table === 'hooks' || table.startsWith('hooks.')) return true
-      continue
-    }
-    if (!table && /^["']?hooks["']?\s*(=|\.)/.test(line)) return true
-  }
-  return false
-}
-
 // Antigravity uses named definitions with direct handler arrays, unlike Gemini CLI.
 // https://antigravity.google/docs/hooks/
 function planAntigravityHooks(path, remove, node, created) {
@@ -738,16 +732,11 @@ function planAgent(agent, remove, node) {
   const warnings = []
   const previousInstall = asMap(readJson(join(globalDir(), 'integrations.json'), {}))[agent]
   const created = previousInstall?.created === true
+  // Codex loads hooks.json alongside inline hooks. Leave config.toml and its trust records alone.
   if (['claude', 'codex', 'gemini'].includes(agent)) {
     const path = targets[agent].settings
     const current = readUserJson(path)
     const next = mergeHooks(current.value, agent, remove, node)
-    if (agent === 'codex' && !remove) {
-      const config = join(dirname(path), 'config.toml')
-      if (existsSync(config) && tomlDefinesHooks(readFileSync(config, 'utf8'))) {
-        throw Error(`${config} defines hooks inline. Move them to hooks.json, then install again.`)
-      }
-    }
     if (current.value.disableAllHooks === true) warnings.push(`${path} sets disableAllHooks, so these hooks will not run until it is removed.`)
     if (JSON.stringify(current.value) !== JSON.stringify(next)) {
       // Removing our entries from a file arnstack created leaves "{}"; delete that file instead.

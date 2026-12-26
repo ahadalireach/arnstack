@@ -13,9 +13,23 @@ npm install -g arnstack
 arnstack install --global
 ```
 
-The first command makes `arnstack` available in your terminal. The second installs the skills for Codex, Claude Code and Antigravity under your user account (which T3 Code and standalone sessions share). Confirm the skills you want and review any name conflicts. To target just Codex, use `arnstack install --global --agent codex` for the second command.
+The first command makes `arnstack` available in your terminal. The second installs all skills for Codex, Claude Code and Antigravity under your user account (which T3 Code and standalone sessions share) and connects memory. Add `--dry-run` to preview the changes, `--agent codex` to target just Codex or `--no-memory` to skip the hooks.
 
 Restart your agent session, open any existing or new repository and try `$review Check my changes for regressions.` **You do not need to run setup in each project after a global install.** Other user accounts and other laptops need their own installation.
+
+### Add individual skills to an existing setup
+
+Choose the skills and agents you want. Each command below works on its own.
+
+```sh
+npx --yes arnstack@latest install review --agent codex --prefix arnstack-
+arnstack install debug test verify --agent codex claude
+arnstack install full-send --project --on-conflict rename
+```
+
+The first command works without a global CLI. Restart Codex and try `$arnstack-review Check my last commit.` The second installs three skills across projects. The third puts one workflow in the current project. If `full-send` already exists, invoke the new copy as `$arnstack-full-send` in Codex or `/arnstack-full-send` in Claude Code.
+
+Selecting skills by name leaves memory hooks alone. Add `--memory` to a global selection to connect them. Workflows include linked instructions and scripts inside their own folders, so you can install a single workflow without exposing extra skills. You still need the tools used by that workflow. Rerun the same command to update just those skills.
 
 ### Use multiple projects
 
@@ -517,8 +531,10 @@ $triage-backlog Review this backlog export. Show uncertain cases first. Do not p
 | `arnstack --list` or `-l` | List the bundled skills without installing them. |
 | `arnstack install --global` or `-g` | Install for the current user. Running `arnstack` alone also starts a global install. |
 | `arnstack install --project` | Install at the nearest initialized directory or Git root, including from a nested folder. |
-| `--skill` or `-s` | Select one or more names, such as `--skill plan build verify`. |
-| `--agent` or `-a` | Select provider targets from `codex`, `claude-code` and `antigravity-cli`. This flag selects installation paths, not a role. |
+| `arnstack install <name> ...` | Install just the named skills. `arnstack install review debug` and `arnstack --skill review debug` are equivalent. The short flag is `-s`. |
+| `arnstack --list-agents` | List the agent names recognized by the installed Skills library and Arnstack shortcuts. |
+| `--agent` or `-a` | Choose one or more targets. Defaults to `codex`, `claude-code` and `antigravity-cli`. Shortcuts include `claude`, `agy`, `gemini` and `kiro`. Some agents share the same skills directory. |
+| `--memory` or `--no-memory` | Connect or skip memory hooks for a global install. Only a full global install connects them by default. Skipping leaves existing hooks in place. |
 | `--on-conflict` | Choose `skip` (default, keep existing non-Arnstack skills), `rename` (install colliding skills as `arnstack-<skill>`) or `overwrite`. |
 | `--prefix <str>` | Install selected skills with a name prefix such as `--prefix arnstack-`. |
 | `--dry-run` | Preview target root, skills, project guidance and collisions without writing files. |
@@ -526,7 +542,7 @@ $triage-backlog Review this backlog export. Show uncertain cases first. Do not p
 | `arnstack init [directory] --dry-run` | Preview the root and settings without creating files. |
 | `arnstack init [directory]` | Create the directory if needed and save private settings. Run again to change individual preferences. |
 
-Choose one scope per install. **Omitting scope on `install` defaults to global**, even inside an initialized project. Installing globally uses a shared copy in `~/.agents/skills/` and provider links where supported. A project install can create `.agents/skills/`, provider directories and `skills-lock.json`. Check the diff before committing because lock entries can reference local source paths.
+Choose one scope per install. **Omitting scope on `install` defaults to global**, even inside an initialized project. A global install can use a shared copy in `~/.agents/skills/` and provider links or a single agent’s own directory. A project install can create `.agents/skills/`, provider directories and `skills-lock.json`. Check the diff before committing because lock entries can reference local source paths, including self-contained copies under `~/.cache/arnstack/`.
 
 `init` sets preferences independently of skill installation. Without a directory it uses the nearest initialized ancestor or Git root, falling back to the current folder. Use an explicit path for a subproject. A nested Git repository has its own scope.
 
@@ -763,12 +779,12 @@ Private mode refreshes facts during initialization, explicit scans and managed d
 
 ### Memory across projects and agents
 
-A global install also gives your agents one shared memory on this laptop. It covers every project and chat, and works in Claude Code, Codex, Gemini CLI, Kiro and Antigravity. It has two layers:
+A full global install gives your agents one shared memory on this laptop. It works in Claude Code, Codex, Gemini CLI, Kiro and Antigravity.
 
 - **Project memory** keeps the basics of each repository: its name, stack, scripts, remote and description. It also keeps notes and short digests of recent sessions.
 - **Global memory** keeps cross-project notes and preferences, plus an index of every project you have worked in with its last intent.
 
-`arnstack install --global` connects hooks for the agents you install skills for and for any agent folder it finds (`~/.claude`, `~/.codex`, `~/.gemini`, `~/.kiro`). Add `--no-memory` to skip this. Use `arnstack memory hooks install|uninstall|status` to manage the hooks later. The hooks run a private copy of the memory scripts in `~/.arnstack/runtime/`, so they keep working after npm updates or npx cache cleanups.
+`arnstack install --global` connects hooks for the default agents and any supported agent folders it finds (`~/.claude`, `~/.codex`, `~/.gemini`, `~/.kiro`). An explicit `--agent` limits hook installation to those targets. Add `--no-memory` to skip hooks, or use `arnstack install learn --memory` to opt in with a single skill. Use `arnstack memory hooks install|uninstall|status` to manage the hooks later. The hooks run a private copy of the memory scripts in `~/.arnstack/runtime/`, so they keep working after npm updates or npx cache cleanups.
 
 | Agent | When memory is loaded | What is captured |
 |---|---|---|
@@ -779,7 +795,9 @@ A global install also gives your agents one shared memory on this laptop. It cov
 | [Antigravity](https://antigravity.google/docs/hooks/) | Session start and before model calls, with a rules fallback | Prompts and files touched |
 | Other agents | Call `arnstack memory hook plain session-start` and `arnstack memory hook plain prompt` with JSON on stdin | Send `cwd`, `session_id` and the user’s `prompt` to share the same learning rules |
 
-In Codex, open `/hooks` once to approve the Arnstack commands, then start a new session. The install status shows which commands are configured. Codex decides whether they are trusted.
+Arnstack adds its Codex commands to `$CODEX_HOME/hooks.json` (normally `~/.codex/hooks.json`) and leaves `config.toml` and existing approvals alone. [Codex loads both formats](https://developers.openai.com/codex/hooks/#where-codex-looks-for-hooks) and may show a startup notice if you also define hooks inline. You can keep those hooks where they are. Open `/hooks` in Codex to review the new commands, then start a new session.
+
+Alternate profiles can link their Codex `hooks.json` or Claude Code `settings.json` to the corresponding regular file in `~/.codex` or `~/.claude`. Changes apply to all profiles sharing that file. Arnstack preserves the link and skips links to other locations.
 
 **Automatic notes.** With prompt capture enabled, hooks recognize short, standalone English statements such as “We use pnpm”, “We decided to use SQLite”, “I prefer small patches” and “Remember that migrations live in db/migrate”. These become project notes without waiting for compaction. Say “Across all projects, I prefer short replies” to save a global preference. Other prompts can still appear in session excerpts. Project notes can match searches from other projects in the shared pool.
 

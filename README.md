@@ -30,7 +30,15 @@ Open the cited line and try the suggested check. For example, if pagination chan
 
 ## Install
 
-With Node.js 22.20+, npm and Git, run this once for **all current and future projects on your laptop**.
+With Node.js 22.20+, npm and Git, you can add **one skill** to your existing setup without connecting memory or installing the CLI globally.
+
+```sh
+npx --yes arnstack@latest install review --agent codex --prefix arnstack-
+```
+
+Restart Codex and try `$arnstack-review Check my last commit.` The prefix keeps your existing `review` available. Use `--project` to limit the install to one repository. For Claude Code use `--agent claude` and invoke `/arnstack-review`.
+
+For **all skills and shared memory** across current and future projects, run these commands once.
 
 ```sh
 npm install -g arnstack
@@ -41,6 +49,10 @@ Restart your agent session and try `$debug Fix issue #42 and add a regression te
 
 | Scope | What to run |
 |---|---|
+| Browse skills and agent targets | `arnstack --list` and `arnstack --list-agents` |
+| Selected skills without memory hooks | `arnstack install debug test verify` |
+| All skills without memory hooks | `arnstack install --global --no-memory` |
+| Keep both copies when names collide | `arnstack install --on-conflict rename` |
 | Different settings for one repo | `arnstack init --effort economy` inside that repo |
 | Only selected projects | Skip the global skills install. Run `arnstack setup` in each chosen repo. |
 | One project without a global CLI | `npx --yes arnstack setup` |
@@ -54,7 +66,7 @@ Use `arnstack --version` to check the installed version. Set `NO_UPDATE_NOTIFIER
 
 ### Memory across projects and agents
 
-The global install also connects one private memory pool to Claude Code, Codex, Gemini CLI, Kiro and Antigravity. Each session starts with the current project's basics, its recent sessions and notes, your global preferences and the other projects you work on. Each prompt brings back relevant notes from any project. Compaction summaries are saved, so context survives `/compact`.
+The full global install connects one private memory pool to Claude Code, Codex, Gemini CLI, Kiro and Antigravity. When selecting individual skills, add `--memory` to opt in. Codex users can keep existing hooks and approvals in `config.toml`. Open `/hooks` in Codex to review the new commands.
 
 ```sh
 arnstack memory note "Payments use Stripe Checkout" --kind decision   # this project
