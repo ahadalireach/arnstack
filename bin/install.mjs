@@ -278,6 +278,9 @@ function installSource(source, plan) {
           if (lstatSync(root, { throwIfNoEntry: false })) renameSync(root, join(temp, 'old'))
           renameSync(join(temp, 'new'), root)
         }
+      } catch (error) {
+        // Another process may already have published this exact bundle.
+        if (!matchesBundle(root, files)) throw error
       } finally {
         unlock()
       }

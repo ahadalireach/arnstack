@@ -6,7 +6,7 @@ import { join, resolve } from 'node:path'
 import test from 'node:test'
 import { durableBullets, foldSessions } from '../skills/orchestrator/scripts/memory.mjs'
 import { formatOutput, isSlashCommand, mergeHooks, mergeRulesBlock, normalizeInput, transcriptFiles } from '../skills/orchestrator/scripts/memory-hooks.mjs'
-import { rank, redact, relativePath, sanitizeRemote, similarity, tokens } from '../skills/orchestrator/scripts/memory-store.mjs'
+import { acquireFileLock, rank, redact, relativePath, sanitizeRemote, similarity, tokens } from '../skills/orchestrator/scripts/memory-store.mjs'
 
 const cli = resolve('bin/arnstack.mjs')
 
@@ -431,6 +431,22 @@ test('environment-style secrets are redacted and stored text cannot close the me
     assert.doesNotMatch(start.slice('<arnstack-memory>'.length, -'</arnstack-memory>'.length), /<\/?arnstack-memory|<b>/i)
   }
   assert.doesNotMatch(run(good, ['memory', 'context']).stdout.slice(0, -20), /<\/arnstack-memory>\n?.+/)
+})
+
+test('a delayed stale lock check cannot evict a new owner', t => {
+  const { root } = fixture(t)
+  const path = join(root, 'bundle')
+  const release = acquireFileLock(path, 100)
+  let releaseReplacement
+  // Another waiter replaces the dead owner's lock while the first checks its PID.
+  t.mock.method(process, 'kill', () => {
+    release()
+    releaseReplacement = acquireFileLock(path, 100)
+    throw Object.assign(Error('owner exited'), { code: 'ESRCH' })
+  }, { times: 1 })
+  assert.throws(() => acquireFileLock(path, 20), /is busy/)
+  releaseReplacement()
+  assert.ok(!existsSync(path + '.lock'))
 })
 
 test('a crashed writer lock is cleared at once and a busy lock never stalls a hook', t => {
