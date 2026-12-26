@@ -13,7 +13,8 @@ const memoryHook = args[0] === 'memory' && args[1] === 'hook'
 if (process.stderr.isTTY && !memoryHook && !process.env.CI && !process.env.NO_UPDATE_NOTIFIER) {
   try {
     const { notifyUpdate } = await import('./update.mjs')
-    await notifyUpdate(pkg.version)
+    const status = await notifyUpdate(pkg.version, args)
+    if (status !== undefined) process.exit(status)
   } catch {} // An update check must never prevent a command from running.
 }
 if (args[0] === '--version' || args[0] === '-v') {
