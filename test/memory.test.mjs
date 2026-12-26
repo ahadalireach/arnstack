@@ -738,8 +738,21 @@ test('Codex installs alongside approval records and inline hooks without rewriti
   }
 })
 
+test('Gemini uninstall honors settings ownership recorded before profile support', t => {
+  const { home, root, store, json } = fixture(t)
+  const settings = join(home, '.gemini/settings.json')
+  const hooks = action => json(root, ['memory', 'hooks', action, '--agent', 'gemini'])
+  for (const reinstall of [false, true]) {
+    hooks('install')
+    writeFileSync(join(store, 'global/integrations.json'), JSON.stringify({ gemini: { created: true } }))
+    if (reinstall) hooks('install')
+    hooks('uninstall')
+    assert.ok(!existsSync(settings))
+  }
+})
+
 test('linked profiles can share the standard hooks file but cannot redirect writes elsewhere', { skip: process.platform === 'win32' }, t => {
-  const { home, root, json, run } = fixture(t, { agents: ['.codex', 'profile'] })
+  const { home, root, json, run, store } = fixture(t, { agents: ['.codex', 'profile'] })
   const path = join(home, '.codex/hooks.json')
   const link = join(home, 'profile/hooks.json')
   const env = { extraEnv: { CODEX_HOME: join(home, 'profile') } }
@@ -767,8 +780,10 @@ test('linked profiles can share the standard hooks file but cannot redirect writ
   symlinkSync(home, linkedHome)
   const alias = { extraEnv: { ...env.extraEnv, HOME: linkedHome } }
   assert.deepEqual(json(root, [...install, '--dry-run'], alias).agents[0].files, ['write ' + join(linkedHome, '.codex/hooks.json')])
-  json(root, install, env)
+  json(root, install, alias)
+  assert.equal(json(root, ['memory', 'hooks', 'status'], env).agents.codex.created, true)
   json(root, ['memory', 'hooks', 'uninstall', '--agent', 'codex'], env)
+  assert.ok(!existsSync(join(store, 'runtime')))
   assert.equal(realpathSync(link), path)
   assert.deepEqual(JSON.parse(readFileSync(path, 'utf8')), {})
   assert.deepEqual(json(root, install, env).agents[0].files, ['write ' + path])

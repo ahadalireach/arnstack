@@ -112,14 +112,15 @@ function lockIsStale(lock) {
   try { owner = JSON.parse(text) } catch { return false }
   return !alive(owner?.pid)
 }
-function acquire(lock, maxWait) {
+export function acquireFileLock(path, maxWait, resource = 'memory') {
+  const lock = path + '.lock'
   const token = randomUUID()
   const started = Date.now()
   for (let attempt = 0; ; attempt++) {
     try {
       mkdirSync(lock, { mode: 0o700 })
       try { writeFileSync(join(lock, 'owner'), JSON.stringify({ pid: process.pid, token, at: Date.now() })) } catch {}
-      return token
+      return () => release(lock, token)
     } catch (error) {
       if (error.code !== 'EEXIST') throw error
       let stale = false
@@ -130,7 +131,7 @@ function acquire(lock, maxWait) {
         try { renameSync(lock, grave); rmSync(grave, { recursive: true, force: true }) } catch {}
         continue
       }
-      if (Date.now() - started > maxWait) throw Error('Arnstack memory is busy. Try again.')
+      if (Date.now() - started > maxWait) throw Error(`Arnstack ${resource} is busy. Try again.`)
       pause(4 + Math.min(attempt, 16))
     }
   }
@@ -147,8 +148,7 @@ function release(lock, token) {
 export function updateJson(dir, name, transform, fallback = {}, { maxWait = Number(process.env.ARNSTACK_LOCK_WAIT_MS) || 1500 } = {}) {
   ensureDir(dir)
   const path = join(dir, name)
-  const lock = path + '.lock'
-  const token = acquire(lock, maxWait)
+  const unlock = acquireFileLock(path, maxWait)
   const temp = path + '.' + randomUUID()
   try {
     const current = readJson(path, fallback)
@@ -159,7 +159,7 @@ export function updateJson(dir, name, transform, fallback = {}, { maxWait = Numb
     return next
   } finally {
     rmSync(temp, { force: true })
-    release(lock, token)
+    unlock()
   }
 }
 

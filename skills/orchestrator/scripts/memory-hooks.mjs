@@ -13,7 +13,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { spawn } from 'node:child_process'
 import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 import {
@@ -735,15 +735,23 @@ function planAntigravityHooks(path, remove, node, created) {
   return [{ path, content: restoredText(path, next) ?? JSON.stringify(next, null, indent) + '\n', hooksCreated: !exists }]
 }
 
-// An old agent-wide "created" flag cannot prove ownership of a particular profile.
-function activeInstall(record, target) {
-  return target.settings ? record?.profiles?.[target.settings] : record
+// Only Claude and Codex have independent profiles. Gemini keeps its original agent-wide record.
+function profileKey(agent, targets) {
+  if (agent !== 'claude' && agent !== 'codex') return
+  const path = targets[agent].settings
+  // The file itself may be gone by the time uninstall removes its record.
+  try { return join(realpathSync(dirname(path)), basename(path)) } catch { return path }
+}
+
+function activeInstall(integrations, agent, targets) {
+  const key = profileKey(agent, targets)
+  return key ? integrations[agent]?.profiles?.[key] : integrations[agent]
 }
 
 function planAgent(agent, remove, node, targets) {
   const changes = []
   const warnings = []
-  const previousInstall = activeInstall(asMap(readJson(join(globalDir(), 'integrations.json'), {}))[agent], targets[agent])
+  const previousInstall = activeInstall(asMap(readJson(join(globalDir(), 'integrations.json'), {})), agent, targets)
   const created = previousInstall?.created === true
   // Codex loads hooks.json alongside inline hooks. Leave config.toml and its trust records alone.
   if (['claude', 'codex', 'gemini'].includes(agent)) {
@@ -825,7 +833,7 @@ export function manageIntegrations(args) {
           if (!installed && existsSync(targets.antigravity.rules)) installed = readFileSync(targets.antigravity.rules, 'utf8').includes(blockStart)
         }
       } catch {}
-      report[agent] = { installed, detected: detected.includes(agent), ...asMap(activeInstall(integrations[agent], targets[agent])) }
+      report[agent] = { installed, detected: detected.includes(agent), ...asMap(activeInstall(integrations, agent, targets)) }
     }
     return { runtime: existsSync(hookScript()) ? runtimeDir() : null, agents: report }
   }
@@ -863,7 +871,7 @@ export function manageIntegrations(args) {
   const remaining = updateJson(globalDir(), 'integrations.json', current => {
     const next = asMap(current)
     for (const { agent, changes } of plan) {
-      const path = targets[agent].settings
+      const path = profileKey(agent, targets)
       const records = path ? asMap(next[agent]?.profiles) : next
       const key = path ?? agent
       if (remove) delete records[key]

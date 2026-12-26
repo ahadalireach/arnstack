@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto'
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
+import { acquireFileLock } from '../skills/orchestrator/scripts/memory-store.mjs'
 import { resources, standalone } from './skill-files.mjs'
 
 const defaultAgents = ['codex', 'claude-code', 'antigravity-cli']
@@ -249,7 +250,8 @@ function installSource(source, plan) {
       if (path.startsWith('references/related/')) bundled = true
       let bytes = data
       if (plan.rename[name] && path === 'agents/openai.yaml') {
-        bytes = Buffer.from(data.toString().replaceAll('$' + name, '$' + plan.rename[name]))
+        const prompt = data.toString().replace(/\$[\w-]+/g, token => token === '$' + name ? '$' + plan.rename[name] : token)
+        bytes = Buffer.from(prompt)
         bundled = true
       }
       files.set(join(skills, name, path), { bytes, mode })
@@ -269,12 +271,15 @@ function installSource(source, plan) {
         mkdirSync(dirname(target), { recursive: true })
         writeFileSync(target, bytes, { mode })
       }
-      // Move a damaged cache aside only once its replacement is ready.
+      // Recheck under the lock so a second repair never moves a valid bundle out from under readers.
+      const unlock = acquireFileLock(root, 10_000, 'skill cache')
       try {
-        if (lstatSync(root, { throwIfNoEntry: false }) && !matchesBundle(root, files)) renameSync(root, join(temp, 'old'))
-        renameSync(join(temp, 'new'), root)
-      } catch (error) {
-        if (!matchesBundle(root, files)) throw error
+        if (!matchesBundle(root, files)) {
+          if (lstatSync(root, { throwIfNoEntry: false })) renameSync(root, join(temp, 'old'))
+          renameSync(join(temp, 'new'), root)
+        }
+      } finally {
+        unlock()
       }
     } finally {
       rmSync(temp, { recursive: true, force: true })
