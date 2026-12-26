@@ -739,7 +739,7 @@ test('Codex installs alongside approval records and inline hooks without rewriti
 })
 
 test('linked profiles can share the standard hooks file but cannot redirect writes elsewhere', { skip: process.platform === 'win32' }, t => {
-  const { home, root, json } = fixture(t, { agents: ['.codex', 'profile'] })
+  const { home, root, json, run } = fixture(t, { agents: ['.codex', 'profile'] })
   const path = join(home, '.codex/hooks.json')
   const link = join(home, 'profile/hooks.json')
   const env = { extraEnv: { CODEX_HOME: join(home, 'profile') } }
@@ -758,6 +758,48 @@ test('linked profiles can share the standard hooks file but cannot redirect writ
   symlinkSync(other, link)
   assert.match(json(root, install, { ...env, expected: 1 }).errors[0].message, /symbolic link/)
   assert.equal(readFileSync(other, 'utf8'), original)
+
+  // When arnstack created the shared file, uninstall keeps it so the linked profile can reinstall.
+  rmSync(link)
+  rmSync(path)
+  symlinkSync('../.codex/hooks.json', link)
+  const linkedHome = join(root, 'linked home')
+  symlinkSync(home, linkedHome)
+  const alias = { extraEnv: { ...env.extraEnv, HOME: linkedHome } }
+  assert.deepEqual(json(root, [...install, '--dry-run'], alias).agents[0].files, ['write ' + join(linkedHome, '.codex/hooks.json')])
+  json(root, install, env)
+  json(root, ['memory', 'hooks', 'uninstall', '--agent', 'codex'], env)
+  assert.equal(realpathSync(link), path)
+  assert.deepEqual(JSON.parse(readFileSync(path, 'utf8')), {})
+  assert.deepEqual(json(root, install, env).agents[0].files, ['write ' + path])
+
+  // Arnstack commands copied into config.toml would run twice, so install warns.
+  const config = join(home, 'profile/config.toml')
+  const command = JSON.parse(readFileSync(path, 'utf8')).hooks.Stop[0].hooks[0].command
+  writeFileSync(config, `# command = ${JSON.stringify(command)}\n`)
+  assert.equal(json(root, install, env).warnings, undefined)
+  writeFileSync(config, `[[hooks.Stop]]\n[[hooks.Stop.hooks]]\ntype = "command"\ncommand = ${JSON.stringify(command)}\n`)
+  assert.match(run(root, ['install', 'review', '--agent', 'codex', '--memory'], env).stderr, /twice/)
+  writeFileSync(config, `[[hooks.Stop.hooks]]\ncommand = '''\n${command.replace(/^node/, '"/custom/node"')}'''\n`)
+  assert.match(json(root, install, env).warnings[0], /twice/)
+})
+
+test('uninstall keeps another profile running and removes only files it created', t => {
+  const { home, root, store, json } = fixture(t, { agents: ['profile'] })
+  const env = { extraEnv: { CLAUDE_CONFIG_DIR: join(home, 'profile') } }
+  const settings = join(home, 'profile/settings.json')
+  const original = '{"hooks":{}}\n'
+  writeFileSync(settings, original)
+  const hooks = (action, options) => json(root, ['memory', 'hooks', action, '--agent', 'claude'], options)
+  hooks('install')
+  hooks('install', env)
+  hooks('uninstall', env)
+  assert.equal(readFileSync(settings, 'utf8'), original)
+  assert.ok(existsSync(join(store, 'runtime/memory-hook.mjs')))
+  assert.equal(hooks('status').agents.claude.installed, true)
+  hooks('uninstall')
+  assert.ok(!existsSync(join(home, '.claude/settings.json')))
+  assert.ok(!existsSync(join(store, 'runtime')))
 })
 
 test('installed Antigravity hooks learn once per turn and preserve other definitions', t => {

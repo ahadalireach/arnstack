@@ -316,8 +316,9 @@ async function install(args, target) {
   }
 
   const result = await executeSkillInstall({ source, cwd, scope, agents, plan })
-  if (result.installed?.length) {
-    console.log(`Installed ${plan.install.length} skill(s) (${scope}) for ${agents.join(', ')}.`)
+  const installed = [...new Set(result.installed.map(item => item.skill))]
+  if (installed.length && !result.failed.length) {
+    console.log(`Installed ${installed.length} skill(s) (${scope}) for ${agents.join(', ')}.`)
   }
   for (const line of formatCollisions(plan.collisions)) console.log(line)
   if (guidance.projectRules.length || guidance.projectSkills.length) {
@@ -325,12 +326,12 @@ async function install(args, target) {
     console.log(`Detected project guidance (${refs.join(', ')}); Arnstack skills will follow these conventions.`)
   }
   if (result.failed?.length) {
+    if (installed.length) console.error(`Partial install. ${result.installed.length} skill destination(s) updated before reporting errors.`)
     for (const fail of result.failed) console.error(`${fail.skill} (${fail.agent}): ${fail.message}`)
     process.exitCode = 1
     return
   }
-  if (requestedSkills.length && result.installed.length) {
-    const installed = [...new Set(result.installed.map(item => item.skill))]
+  if (requestedSkills.length && installed.length) {
     console.log(`Restart your agent session to use ${installed.join(', ')}.`)
   }
   if (withMemory) {
@@ -340,6 +341,7 @@ async function install(args, target) {
         console.log(`Connected cross-project memory for ${memory.agents.map(a => a.agent).join(', ')} (undo: arnstack memory hooks uninstall).`)
         for (const note of memory.notes) console.log(note)
       }
+      for (const warning of memory?.warnings ?? []) console.error(warning)
       for (const error of memory?.errors ?? []) console.error(`Memory hooks for ${error.agent} skipped: ${error.message}`)
     } catch (error) {
       console.error('Memory hooks skipped: ' + error.message)

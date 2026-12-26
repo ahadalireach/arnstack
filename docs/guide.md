@@ -797,7 +797,7 @@ A full global install gives your agents one shared memory on this laptop. It wor
 
 Arnstack adds its Codex commands to `$CODEX_HOME/hooks.json` (normally `~/.codex/hooks.json`) and leaves `config.toml` and existing approvals alone. [Codex loads both formats](https://developers.openai.com/codex/hooks/#where-codex-looks-for-hooks) and may show a startup notice if you also define hooks inline. You can keep those hooks where they are. Open `/hooks` in Codex to review the new commands, then start a new session.
 
-Alternate profiles can link their Codex `hooks.json` or Claude Code `settings.json` to the corresponding regular file in `~/.codex` or `~/.claude`. Changes apply to all profiles sharing that file. Arnstack preserves the link and skips links to other locations.
+Alternate profiles can link their Codex `hooks.json` or Claude Code `settings.json` to the corresponding regular file in `~/.codex` or `~/.claude`. Changes apply to all profiles sharing that file. Arnstack preserves the link and skips links to other locations. If you use separate settings files, run uninstall in each profile you want to disconnect. The runtime stays available to other installed profiles.
 
 **Automatic notes.** With prompt capture enabled, hooks recognize short, standalone English statements such as “We use pnpm”, “We decided to use SQLite”, “I prefer small patches” and “Remember that migrations live in db/migrate”. These become project notes without waiting for compaction. Say “Across all projects, I prefer short replies” to save a global preference. Other prompts can still appear in session excerpts. Project notes can match searches from other projects in the shared pool.
 
@@ -825,7 +825,7 @@ Arnstack also compacts its own store once a day, in a detached background proces
 | `arnstack memory config [key [value]]` | Show or change settings such as `enabled`, `capturePrompts`, `injectOnPrompt`, `startBudget` and `excludePaths`. |
 | `arnstack memory export [--format md\|json]` | Export memory. |
 | `arnstack memory wipe --project\|--global\|--all --yes` | Delete memory pools. Settings and learning state stay. |
-| `arnstack memory hooks install\|uninstall\|status [--agent name]` | Manage agent hooks. Uninstall restores other hooks and removes the runtime copy. |
+| `arnstack memory hooks install\|uninstall\|status [--agent name]` | Manage agent hooks. Uninstall preserves other hooks and removes the runtime copy after the last profile disconnects. |
 
 **What is never stored.** Prompts are cut to 280 characters, and replies to 400 characters. Before anything is saved, Arnstack removes text inside `<private>…</private>`, removes its own injected blocks and redacts tokens, keys, passwords, JWTs and credentials in URLs. Transcripts contain only file paths. Subagent turns are skipped, and so are projects with `--learning off` and paths in `excludePaths`. Those projects also disappear from every other project's context and from `recall`. Stored text is shown with its angle brackets replaced, so a repository name or a note cannot close the memory block or pose as instructions. Set `ARNSTACK_MEMORY=off` or `memory config enabled false` to pause everything. Hooks fail open: errors go to `~/.arnstack/global/hook-errors.log` and the agent continues. If another session holds a file lock, a hook waits at most about 1.5 seconds, still injects memory and skips its own write.
 

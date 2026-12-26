@@ -2,7 +2,7 @@ import { getSupportedAgents, installSkills, listSkills, resolveSource } from 'sk
 import { createHash } from 'node:crypto'
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { resources, standalone } from './skill-files.mjs'
 
 const defaultAgents = ['codex', 'claude-code', 'antigravity-cli']
@@ -83,7 +83,8 @@ async function detectExisting(cwd, scope, targetAgents, source) {
   const classify = name => {
     const entry = locks[name]
     if (!entry) return local
-    return isArnstackSource(entry.source, source) ? 'arnstack' : 'external'
+    const from = entry.sourceType === 'local' && typeof entry.source === 'string' ? resolve(cwd, entry.source) : entry.source
+    return isArnstackSource(from, source) ? 'arnstack' : 'external'
   }
 
   if (existsSync(cwd)) {
@@ -102,15 +103,18 @@ async function detectExisting(cwd, scope, targetAgents, source) {
 
   for (const dir of agentSkillDirs(cwd, scope, targetAgents)) {
     if (!existsSync(dir)) continue
-    let entries = []
-    try { entries = readdirSync(dir, { withFileTypes: true }) } catch { continue }
+    // Probe the lowercase install path so Review also protects review on case-insensitive volumes.
+    let entries
+    try { entries = new Set(readdirSync(dir)) } catch { continue }
     for (const entry of entries) {
-      const name = entry.name
-      if (name.startsWith('.') || (!entry.isDirectory() && !entry.isSymbolicLink())) continue
-      const full = join(dir, name)
+      const name = entry.toLowerCase()
+      if (name.startsWith('.') || (entry !== name && entries.has(name))) continue
+      const full = join(dir, entry)
       try {
-        if (!readdirSync(full).length) continue
-      } catch {
+        if (!readdirSync(join(dir, name)).length) continue
+      } catch (error) {
+        // Only a dangling link is safe to replace. A file or unreadable directory may be personal.
+        if (error.code !== 'ENOENT') existing.set(name, { name, path: full, owner: local })
         continue
       }
       const hit = existing.get(name)
@@ -136,6 +140,10 @@ export async function listBundledSkills(source) {
 }
 
 export async function planSkillInstall({ source, cwd, scope, requestedSkills, agents, onConflict = 'skip', prefix }) {
+  const projectOnly = agents.filter(id => !supported.get(id)?.globalSkillsDir)
+  if (scope === 'global' && projectOnly.length) {
+    throw Error(`Use --project to install skills for ${projectOnly.join(', ')}. These agents have no global skills directory.`)
+  }
   if (!conflictModes.includes(onConflict)) {
     throw Error(`Choose --on-conflict from ${conflictModes.join(', ')}.`)
   }
@@ -196,6 +204,25 @@ export async function planSkillInstall({ source, cwd, scope, requestedSkills, ag
   return { selected, install, rename, collisions, skipped, onConflict, ...(prefix && { prefix }) }
 }
 
+// An interrupted cache cleanup can leave the directory but remove a helper.
+function matchesBundle(root, files) {
+  try {
+    if (!lstatSync(root).isDirectory()) return false
+    let count = 0
+    for (const entry of readdirSync(root, { recursive: true, withFileTypes: true })) {
+      if (entry.isDirectory()) continue
+      const path = join(entry.parentPath, entry.name)
+      const expected = files.get(relative(root, path))
+      if (!entry.isFile() || !expected || !readFileSync(path).equals(expected.bytes)) return false
+      if (process.platform !== 'win32' && (lstatSync(path).mode & 0o100) !== (expected.mode & 0o100)) return false
+      count++
+    }
+    return count === files.size
+  } catch {
+    return false
+  }
+}
+
 // Give the Skills installer the final files up front so its copies, links and
 // lockfile hashes agree. Keep the source available for subsequent restores.
 function installSource(source, plan) {
@@ -203,8 +230,18 @@ function installSource(source, plan) {
     .filter(item => item.isDirectory() && !item.name.startsWith('.'))
   // In a complete install all sibling links already resolve as written.
   if (plan.install.length === dirs.length && !Object.keys(plan.rename).length) return source
-  const catalog = new Map(dirs.map(({ name }) => [name, resources(join(source, name))]))
+  // Read each skill's files only when a selected skill links to it.
+  const names = new Set(dirs.map(({ name }) => name))
+  const loaded = new Map()
+  const catalog = {
+    has: name => names.has(name),
+    get: name => {
+      if (!loaded.has(name)) loaded.set(name, resources(join(source, name)))
+      return loaded.get(name)
+    },
+  }
   const files = new Map()
+  const skills = join('arnstack', 'skills')
   let bundled = false
   for (const name of plan.install.toSorted()) {
     const skill = standalone(name, catalog)
@@ -215,7 +252,7 @@ function installSource(source, plan) {
         bytes = Buffer.from(data.toString().replaceAll('$' + name, '$' + plan.rename[name]))
         bundled = true
       }
-      files.set(join(name, path), { bytes, mode })
+      files.set(join(skills, name, path), { bytes, mode })
     }
   }
   if (!bundled) return source
@@ -223,18 +260,21 @@ function installSource(source, plan) {
   for (const [path, { bytes, mode }] of files) hash.update(JSON.stringify([path, mode, bytes.length])).update(bytes)
   const cache = join(homedir(), '.cache', 'arnstack')
   const root = join(cache, hash.digest('hex'))
-  const skills = join('arnstack', 'skills')
-  if (!existsSync(root)) {
+  if (!matchesBundle(root, files)) {
     mkdirSync(cache, { recursive: true })
     const temp = mkdtempSync(join(cache, 'skills-'))
     try {
       for (const [path, { bytes, mode }] of files) {
-        const target = join(temp, skills, path)
+        const target = join(temp, 'new', path)
         mkdirSync(dirname(target), { recursive: true })
         writeFileSync(target, bytes, { mode })
       }
-      try { renameSync(temp, root) } catch (error) {
-        if (!existsSync(root)) throw error
+      // Move a damaged cache aside only once its replacement is ready.
+      try {
+        if (lstatSync(root, { throwIfNoEntry: false }) && !matchesBundle(root, files)) renameSync(root, join(temp, 'old'))
+        renameSync(join(temp, 'new'), root)
+      } catch (error) {
+        if (!matchesBundle(root, files)) throw error
       }
     } finally {
       rmSync(temp, { recursive: true, force: true })
