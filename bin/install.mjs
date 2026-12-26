@@ -102,9 +102,17 @@ async function detectExisting(cwd, scope, targetAgents, source) {
 
   for (const dir of agentSkillDirs(cwd, scope, targetAgents)) {
     if (!existsSync(dir)) continue
-    for (const name of readdirSync(dir)) {
-      if (name.startsWith('.')) continue
+    let entries = []
+    try { entries = readdirSync(dir, { withFileTypes: true }) } catch { continue }
+    for (const entry of entries) {
+      const name = entry.name
+      if (name.startsWith('.') || (!entry.isDirectory() && !entry.isSymbolicLink())) continue
       const full = join(dir, name)
+      try {
+        if (!readdirSync(full).length) continue
+      } catch {
+        continue
+      }
       const hit = existing.get(name)
       const owner = hit?.owner ?? classify(name)
       if (owner === 'arnstack' && !hasArnstackMetadata(full)) {

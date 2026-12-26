@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { spawnSync, execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, mkdirSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, mkdirSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import test from 'node:test'
@@ -246,4 +246,21 @@ test('setup and install skip colliding project or user skills by default and sup
   assert.equal(globalInstall.status, 0, globalInstall.stderr + globalInstall.stdout)
   assert.equal(read(join(home, '.agents/skills/review/SKILL.md')), '# Personal review\n')
   assert.ok(existsSync(join(home, '.agents/skills/debug/SKILL.md')))
+})
+
+test('leftover empty folders, broken links and a file in place of a skills folder do not block installs', t => {
+  const { root, home, run } = fixture(t)
+  const app = join(root, 'repo')
+  mkdirSync(join(home, '.agents/skills/review'), { recursive: true })
+  symlinkSync(join(root, 'missing'), join(home, '.agents/skills/debug'))
+  mkdirSync(join(home, '.claude'), { recursive: true })
+  writeFileSync(join(home, '.claude/skills'), 'not a folder\n')
+  mkdirSync(app)
+
+  const preview = run(app, 'install', 'review', 'debug', '--agent', 'codex', 'claude-code', '--dry-run')
+  assert.equal(preview.status, 0, preview.stderr)
+  assert.deepEqual(JSON.parse(preview.stdout).collisions, [])
+  const installed = run(app, 'install', 'review', '--agent', 'codex', '--yes')
+  assert.equal(installed.status, 0, installed.stderr + installed.stdout)
+  assert.ok(existsSync(join(home, '.agents/skills/review/SKILL.md')))
 })

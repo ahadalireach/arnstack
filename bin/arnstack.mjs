@@ -106,6 +106,10 @@ function installer() { return import('./install.mjs') }
 async function connectMemory(agents, explicit, dryRun) {
   const { detectAgents, manageIntegrations, normalizeAgent } = await import('../skills/orchestrator/scripts/memory-hooks.mjs')
   const named = agents.map(normalizeAgent).filter(agent => agent && agent !== 'plain')
+  const unsupported = agents.filter(agent => !normalizeAgent(agent))
+  if (explicit && unsupported.length) {
+    console.error(`Memory hooks skipped for ${unsupported.join(', ')}: memory hooks support claude, codex, gemini, kiro and antigravity.`)
+  }
   const chosen = [...new Set(explicit ? named : [...named, ...detectAgents()])]
   if (!chosen.length) return null
   return manageIntegrations(['install', ...chosen.flatMap(a => ['--agent', a]), ...(dryRun ? ['--dry-run'] : [])])
