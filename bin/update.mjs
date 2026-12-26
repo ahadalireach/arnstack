@@ -1,6 +1,6 @@
 import { execSync, spawnSync } from 'node:child_process'
 import { mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs'
-import { homedir } from 'node:os'
+import { constants, homedir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import semver from 'semver'
@@ -45,7 +45,9 @@ const refreshSkills = 'To refresh skills, repeat your original install command w
 
 function canPrompt(args) {
   if (!process.stdin.isTTY || !process.stdout.isTTY) return false
-  if (args.some(arg => ['--yes', '-y', '--dry-run', '--json', '--compact'].includes(arg))) return false
+  if (args.some(arg => ['--yes', '--dry-run', '--json', '--compact'].includes(arg))) return false
+  // -y may follow other boolean short flags, as in -gy or -ly.
+  if (args.some(arg => /^-[gl]*y/.test(arg))) return false
   if (args[0] === 'org' && args[1] === 'mcp') return false
 
   // A checkout, npm link, npx or a project dependency must not replace a different CLI.
@@ -70,9 +72,10 @@ async function confirmUpdate() {
   }
 }
 
-function updateGlobalCli(current) {
+function updateGlobalCli(current, latest) {
   try {
-    execSync('npm install -g arnstack@latest', { ...npmOptions, stdio: ['ignore', 2, 2] })
+    // Pin the checked version so a mirror's stale latest tag cannot downgrade.
+    execSync(`npm install -g arnstack@${latest}`, { ...npmOptions, stdio: ['ignore', 2, 2] })
     const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
     if (semver.gt(version, current)) return version
   } catch {} // npm may fail or leave the installed version unchanged.
@@ -89,7 +92,7 @@ export async function notifyUpdate(current, args) {
   }
   if (!await confirmUpdate()) return
 
-  const version = updateGlobalCli(current)
+  const version = updateGlobalCli(current, latest)
   if (!version) {
     console.error(`Update failed. Continuing with Arnstack ${current}. Retry with npm install -g arnstack@latest.`)
     return
@@ -101,5 +104,9 @@ export async function notifyUpdate(current, args) {
     stdio: 'inherit', env: { ...process.env, NO_UPDATE_NOTIFIER: '1' },
   })
   if (command.error) console.error(command.error.message)
+  if (command.signal) {
+    process.kill(process.pid, command.signal)
+    return 128 + (constants.signals[command.signal] ?? 0)
+  }
   return command.status ?? 1
 }

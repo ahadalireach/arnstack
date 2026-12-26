@@ -73,7 +73,7 @@ test('accepting runs the requested command once with the upgraded CLI', t => {
   const { home, run, log } = fixture(t)
   const result = run(['--version'], 'YES\n')
   assert.equal(result.status, 0, result.stderr)
-  assert.equal(readFileSync(log, 'utf8'), 'install -g arnstack@latest\n')
+  assert.equal(readFileSync(log, 'utf8'), `install -g arnstack@${latest}\n`)
   assert.equal(result.stdout, latest + '\n')
   assert.match(result.stderr, /Updated Arnstack to 999\.10\.0/)
   assert.ok(!existsSync(join(home, '.agents')))
@@ -92,7 +92,7 @@ test('a failed update reports the manual command and still runs the original com
   const { run, log } = fixture(t)
   const result = run(['--version'], 'y\n', { FAIL_NPM: '1' })
   assert.equal(result.status, 0, result.stderr)
-  assert.equal(readFileSync(log, 'utf8'), 'install -g arnstack@latest\n')
+  assert.equal(readFileSync(log, 'utf8'), `install -g arnstack@${latest}\n`)
   assert.match(result.stderr, /update failed/i)
   assert.match(result.stderr, /npm install -g arnstack@latest/)
   assert.equal(result.stdout, pkg.version + '\n')
@@ -103,7 +103,7 @@ test('automation, pipes and a checkout never update a global install', t => {
   for (const [args, env] of [
     [['-v'], { TTY_IN: '' }], [['-v'], { TTY_OUT: '' }],
     [['--help'], { CI: '1' }], [['--help'], { NO_UPDATE_NOTIFIER: '1' }],
-    [['--list', '--yes']], [['--list', '-y']], [['install', '--dry-run', '--no-memory']],
+    [['--list', '--yes']], [['--list', '-y']], [['--list', '-gy']], [['-ly']], [['install', '--dry-run', '--no-memory']],
   ]) {
     const result = run(args, 'y\n', env)
     assert.equal(result.status, 0, result.stderr)
