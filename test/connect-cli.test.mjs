@@ -16,9 +16,22 @@ const cli = fileURLToPath(new URL('../bin/arnstack.mjs', import.meta.url))
 const example = id => new URL('../docs/connect/' + id + '.json', import.meta.url)
 const ids = entries => entries.map(entry => entry.id)
 
+async function stop(child) {
+  if (child.exitCode !== null || child.signalCode !== null) return
+  const exited = once(child, 'exit')
+  child.kill()
+  await exited
+}
+
 function fixture(t) {
   const root = mkdtempSync(join(tmpdir(), 'connect-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const children = []
+  // Servers run inside root, and Windows can't remove a folder a running process uses,
+  // so they are stopped first. A failed removal would also skip every later t.after hook.
+  t.after(async () => {
+    await Promise.all(children.map(stop))
+    rmSync(root, { recursive: true, force: true })
+  })
   const catalog = join(root, 'shared')
   const environment = { PATH: process.env.PATH, ARNSTACK_CATALOG: catalog }
   function run(args, { cwd = root, env = catalog, input, error, status = 0 } = {}) {
@@ -37,7 +50,7 @@ function fixture(t) {
   }
   function start(args) {
     const child = spawn(process.execPath, [cli, ...args], { cwd: root, env: environment })
-    t.after(() => child.kill())
+    children.push(child)
     const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]()
     return async message => {
       if (message) child.stdin.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n')

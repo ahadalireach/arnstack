@@ -16,7 +16,14 @@ const hash = value => createHash('sha256').update(value).digest('hex')
 
 function workspace(t) {
   const dir = mkdtempSync(join(tmpdir(), 'connect-env-'))
-  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const closers = []
+  // Servers keep files in dir open, and Windows can't remove an open file, so they close first.
+  // A failed removal would also skip every later t.after hook.
+  t.after(async () => {
+    for (const close of closers.reverse()) await close()
+    rmSync(dir, { recursive: true, force: true })
+  })
+  const after = close => closers.push(close)
   const save = (name, data) => {
     const file = join(dir, name)
     mkdirSync(dirname(file), { recursive: true })
@@ -42,7 +49,7 @@ function workspace(t) {
     for (const key of ['ARNSTACK_REGISTRY', 'ARNSTACK_REGISTRY_TOKEN', 'ARNSTACK_ENV']) if (!Object.hasOwn(env, key)) delete vars[key]
     return JSON.parse(execFileSync(process.execPath, [cli, ...args], { cwd: dir, env: vars, stdio: ['ignore', 'pipe', 'pipe'] }).toString())
   }
-  return { dir, save, git, repo, run }
+  return { dir, save, git, repo, run, after }
 }
 
 const api = paths => 'openapi: 3.0.0\npaths:\n' + paths.map(p => `  ${p}:\n    get: {}\n`).join('')
@@ -177,7 +184,7 @@ test('registry namespaces environments, limits writers and keeps one owner per i
     { subject: 'other', team: 'Other', scopes: ['read', 'write'], sha256: hash('other') },
   ] })
   const server = await serveRegistry(config)
-  t.after(() => new Promise(resolve => server.close(resolve)))
+  w.after(() => new Promise(resolve => server.close(resolve)))
   const url = 'http://127.0.0.1:' + server.address().port
   const client = (token, env) => registryClient(url, token, env)
   const manifest = (name, data) => w.save(name, data)
@@ -270,7 +277,8 @@ test('a ref snapshot reads a service folder that exists only on that branch, inc
   // An executable source file keeps its inferred dependency.
   w.git('mono', 'checkout', '-q', 'develop')
   chmodSync(join(w.dir, 'mono', 'svc-user', 'client.js'), 0o755)
-  w.git('mono', 'add', 'svc-user/client.js')
+  // Also set the mode in the index: Git on Windows ignores the file system's executable bit.
+  w.git('mono', 'add', '--chmod=+x', 'svc-user/client.js')
   w.git('mono', 'commit', '-q', '-m', 'executable')
   w.git('mono', 'checkout', '-q', 'main')
   assert.equal(w.git('mono', 'ls-tree', 'develop', 'svc-user/client.js').split(' ')[0], '100755')
@@ -322,7 +330,7 @@ test('agent registration is scoped, write-only registry tokens can sync, and tak
     { subject: 'other', team: 'Other', scopes: all, sha256: hash('other') },
   ] })
   const server = await serveRegistry(config)
-  t.after(() => new Promise(resolve => server.close(resolve)))
+  w.after(() => new Promise(resolve => server.close(resolve)))
   const url = 'http://127.0.0.1:' + server.address().port
   w.save('svc/openapi.json', { openapi: '3.0.0', paths: { '/v1/x': { get: {} } } })
   const inventory = w.save('org.json', { repositories: [{ path: 'svc', id: 'svc', team: 'Core', description: 'S' }] })
@@ -345,7 +353,7 @@ test('agent registration is scoped, write-only registry tokens can sync, and tak
   mkdirSync(catalog)
   const { serveAgent } = await import('../bin/connect/a2a.mjs')
   const card = await serveAgent({ id: 'helper', team: 'Core', description: 'Helps' }, { port: 0 })
-  t.after(() => new Promise(resolve => card.close(resolve)))
+  w.after(() => new Promise(resolve => card.close(resolve)))
   delete process.env.ARNSTACK_REGISTRY
   const entry = await connect(['agent', 'register', 'helper', 'Core', '--url', card.agentUrl, '--catalog', catalog, '--env', 'dev'])
   assert.equal(entry.environment, 'dev')

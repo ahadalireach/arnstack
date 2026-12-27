@@ -64,7 +64,12 @@ test('benchmark script summarizes a real delivered run and fails on missing usag
 
   // Also works when invoked through a symlink (as Claude Code installs do).
   const link = join(temp, 'benchmark.mjs')
-  symlinkSync(script, link)
+  try {
+    symlinkSync(script, link)
+  } catch (error) {
+    if (process.platform === 'win32' && error.code === 'EPERM') return t.skip('symbolic links need Developer Mode on Windows')
+    throw error
+  }
   const viaLink = spawnSync(process.execPath, [link], { input: JSON.stringify([run]), encoding: 'utf8' })
   assert.equal(viaLink.status, 1)
   assert.deepEqual(JSON.parse(viaLink.stdout).missingUsage, ['main:test#1'])

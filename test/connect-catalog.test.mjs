@@ -117,7 +117,12 @@ test('catalog mutations refuse symbolic links even to valid snapshots', t => {
   const backup = join(dir, 'backup')
   writeFileSync(backup, readFileSync(target))
   rmSync(target)
-  symlinkSync(backup, target)
+  try {
+    symlinkSync(backup, target)
+  } catch (error) {
+    if (process.platform === 'win32' && error.code === 'EPERM') return t.skip('symbolic links need Developer Mode on Windows')
+    throw error
+  }
   assert.throws(() => publish(dir, source), /regular catalog file/)
   assert.throws(() => remove(dir, 'orders'), /regular catalog file/)
   assert.deepEqual(readFileSync(target), readFileSync(backup))

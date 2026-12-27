@@ -25,6 +25,8 @@ test('file-pr only starts an included Free review after checking access', t => {
     return { out, calls: readFileSync(log, 'utf8') }
   }
   assert.match(run().out, /skipped/)
+  // The fake coderabbit and git commands are shell scripts, which Windows can't run.
+  if (process.platform === 'win32') return t.skip('the fake commands need a POSIX shell')
   writeFileSync(join(dir, 'coderabbit'), `#!/bin/sh
 echo "$*" >> "$LOG"
 case "$1" in
