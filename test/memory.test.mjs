@@ -17,7 +17,7 @@ function fixture(t, { agents = [] } = {}) {
   mkdirSync(home)
   for (const dir of agents) mkdirSync(join(home, dir), { recursive: true })
   // Tests wait longer for locks than real hooks do, so a loaded machine cannot turn into lost writes.
-  const env = { HOME: home, PATH: process.env.PATH, DISABLE_TELEMETRY: '1', CI: '1', ARNSTACK_LOCK_WAIT_MS: '15000' }
+  const env = { HOME: home, USERPROFILE: home, PATH: process.env.PATH, DISABLE_TELEMETRY: '1', CI: '1', ARNSTACK_LOCK_WAIT_MS: '15000' }
   const run = (cwd, args, { expected = 0, input, extraEnv } = {}) => {
     const result = spawnSync(process.execPath, [cli, ...args], { cwd, encoding: 'utf8', input, env: { ...env, ...extraEnv } })
     assert.equal(result.status, expected, result.stderr + result.stdout)
@@ -107,7 +107,7 @@ test('notes live per project or globally, refuse secrets and merge duplicates', 
   run(shop, ['memory', 'remove', 'nope'], { expected: 1 })
 })
 
-test('session start injects the project profile, notes, global notes and other projects within budget', t => {
+test('session start keeps project and global notes, with other projects available on request', t => {
   const { json, hook, repo, run } = fixture(t)
   const shop = repo('shop', { 'package.json': '{"name":"shop","description":"Online shop","dependencies":{"next":"1"},"scripts":{"test":"x"}}' })
   const api = repo('api', { 'pyproject.toml': '[project]\nname = "billing-api"\ndependencies = ["fastapi"]\n' })
@@ -122,7 +122,11 @@ test('session start injects the project profile, notes, global notes and other p
   assert.match(start, /About: Online shop/)
   assert.match(start, /Checkout uses Stripe hosted pages/)
   assert.match(start, /Prefer small focused PRs/)
-  assert.match(start, /billing-api — .*api — python, fastapi — last: "Add an invoices endpoint/)
+  assert.doesNotMatch(start, /billing-api|invoices endpoint/)
+  assert.ok(json(shop, ['memory', 'workspace']).projects.some(p => p.name === 'billing-api'))
+  json(shop, ['memory', 'config', 'workspaceProjects', '12'])
+  const expanded = context(hook('claude', 'session-start', { session_id: 'expanded', cwd: shop }))
+  assert.match(expanded, /billing-api — .*api — python, fastapi — last: "Add an invoices endpoint/)
   assert.equal(hook('claude', 'session-start', { session_id: 'b', cwd: shop, source: 'resume' }), '')
 
   for (let i = 0; i < 40; i++) json(shop, ['memory', 'note', `Distinct fact number ${i} about module alpha${i} beta${i}`])
@@ -133,6 +137,285 @@ test('session start injects the project profile, notes, global notes and other p
   const printed = run(shop, ['memory', 'context', '--budget', '800']).stdout
   assert.ok(printed.startsWith('<arnstack-memory>') && printed.length <= 802, String(printed.length))
   run(shop, ['memory', 'context', '--budget', '300'], { expected: 1 })
+})
+
+test('start and prompt hooks share only what fit, reset on compaction and preserve scoped recall', t => {
+  const { json, hook, repo, run } = fixture(t)
+  const cwd = repo('inventory')
+  const other = repo('carrier')
+  const fact = ['memory', 'learn', 'test']
+  for (const dir of [cwd, other]) json(dir, ['init'])
+  json(other, ['memory', 'register'])
+  json(cwd, [...fact, 'Run warehouse snapshots locally', '--evidence', 'passed'])
+  json(other, [...fact, 'Run carrier manifest checks', '--evidence', 'passed'])
+  json(cwd, ['memory', 'lesson', 'duplicate orders', 'Preserve receipt IDs during retries'])
+  const pref = json(cwd, ['memory', 'lesson', 'review', 'Prefer concise verification reports', '--scope', 'global'])
+  json(cwd, ['memory', 'promote', pref.candidate.id, '--yes'])
+  json(cwd, ['memory', 'note', 'Show a change summary', '--kind', 'preference', '--global'])
+  const previous = 'Validate shipment labels before shipping'
+  hook('codex', 'prompt', { cwd, session_id: 'previous', prompt: previous })
+  const session = { cwd, session_id: 'new' }
+  const start = context(hook('claude', 'session-start', session))
+  for (const text of ['warehouse snapshots', 'receipt IDs', 'concise verification', previous]) assert.ok(start.includes(text), text)
+  assert.match(start, /\[promoted preference\] Prefer concise verification reports/)
+  assert.match(start, /\[saved preference note\] Show a change summary/)
+  const query = 'Run warehouse snapshots locally, preserve receipt IDs during retries, prefer concise verification reports. ' + previous
+  assert.equal(hook('claude', 'prompt', { ...session, prompt: query }), '')
+  // A host can send a prompt before the first session-start event.
+  const fresh = hook('plain', 'prompt', { cwd, session_id: 'prompt-first', prompt: 'Prefer concise verification reports' })
+  assert.match(fresh, /global · promoted preference · .*Prefer concise verification reports/)
+  const cross = context(hook('claude', 'prompt', { ...session, prompt: 'Run carrier manifest checks' }))
+  assert.match(cross, /carrier manifest checks/)
+  assert.equal(hook('claude', 'prompt', { ...session, prompt: 'Run carrier manifest checks' }), '')
+  const compact = context(hook('claude', 'session-start', { ...session, source: 'compact' }))
+  assert.match(compact, /warehouse snapshots/)
+  assert.doesNotMatch(compact, /Run carrier manifest checks/)
+  assert.match(context(hook('claude', 'prompt', { ...session, prompt: 'Run carrier manifest checks' })), /carrier manifest checks/)
+
+  const smaller = run(cwd, ['memory', 'context', '--budget', '500', '--query', 'Run carrier manifest checks']).stdout.trimEnd()
+  assert.ok(smaller.length <= 500, smaller)
+  assert.ok(smaller.endsWith('</arnstack-memory>'))
+  assert.equal(json(cwd, ['recall', 'warehouse snapshots']).results.find(r => r.type === 'fact').id, 'test')
+  json(cwd, [...fact, 'Use parcel reconciliation smoke tests', '--evidence', 'verified'])
+  assert.match(context(hook('claude', 'prompt', { ...session, prompt: 'Use parcel reconciliation smoke tests' })),
+    /parcel reconciliation smoke tests/)
+})
+
+test('switching agents keeps one copy of an echoed goal without losing session evidence', t => {
+  const { hook, json, repo } = fixture(t)
+  const cwd = repo('orders')
+  const saved = 'Stock updates use receipt IDs'
+  const goal = 'Validate confirmation page layout'
+  json(cwd, ['memory', 'note', saved, '--pin'])
+  for (const agent of ['claude', 'codex', 'gemini']) {
+    hook(agent, 'prompt', { cwd, session_id: 'first', prompt: saved })
+    hook(agent, 'prompt', { cwd, session_id: 'second', prompt: goal })
+  }
+  const session = { cwd, session_id: 'new' }
+  const start = hook('plain', 'session-start', session)
+  for (const prompt of [saved, goal]) {
+    assert.equal(start.split(prompt).length, 2)
+    assert.equal(hook('plain', 'prompt', { ...session, prompt }), '')
+  }
+  assert.ok(json(cwd, ['recall', goal]).results.filter(h => h.type === 'session').length >= 3)
+  hook('claude', 'stop', { cwd, session_id: 'first', last_assistant_message: 'Verified no duplicate stock changes' })
+  assert.match(hook('plain', 'session-start', { cwd, session_id: 'after' }), /Verified no duplicate stock changes/)
+})
+
+test('only visible notes and eligible sessions suppress repeated goals at startup', t => {
+  const { hook, json, repo } = fixture(t)
+  const cwd = repo('invoices')
+  const goal = 'Verify invoice totals match receipts'
+  const global = 'Prefer checked examples in replies'
+  const active = 'Migrate billing records safely'
+  for (const topic of ['returns', 'churn', 'policies', 'rates', 'payment', 'refunds',
+    'currency', 'support', 'taxonomy', 'design', 'testing', 'privacy']) {
+    json(cwd, ['memory', 'note', topic + ' module conventions', '--pin'])
+  }
+  json(cwd, ['memory', 'note', goal])
+  json(cwd, ['memory', 'note', global, '--global'])
+  for (const [session_id, prompt] of [['hidden', goal], ['other', active], ['shared', global], ['current', active]]) {
+    hook('plain', 'prompt', { cwd, session_id, prompt })
+  }
+  const text = hook('plain', 'session-start', { cwd, session_id: 'current', source: 'compact' })
+  assert.ok(text.includes('"' + goal + '"'), text)
+  assert.ok(text.includes('"' + active + '"'), text)
+  assert.equal(text.split(global).length, 2)
+  assert.equal(hook('plain', 'prompt', { cwd, session_id: 'current', prompt: global }), '')
+})
+
+test('a session preview suppresses only the shown goal and keeps later evidence searchable', t => {
+  const { hook, json, repo } = fixture(t)
+  const cwd = repo('receipts')
+  const source = { cwd, session_id: 'source' }
+  const reader = { cwd, session_id: 'reader' }
+  const goal = 'Compare warehouse shipment totals'
+  const hidden = 'Preserve invoice retry receipt identifiers'
+  const later = 'Verified carrier manifest reconciliation'
+  for (const prompt of [goal, 'Explain the cancellation policy', hidden]) {
+    hook('codex', 'prompt', { ...source, prompt })
+  }
+  const start = hook('plain', 'session-start', reader)
+  assert.ok(start.includes(goal))
+  assert.ok(!start.includes(hidden))
+  const ask = prompt => hook('plain', 'prompt', { ...reader, prompt })
+  assert.equal(ask(goal), '')
+  const match = ask(hidden)
+  assert.ok(match.includes(hidden), match)
+  assert.ok(!match.includes(goal))
+  assert.equal(ask(hidden), '')
+  hook('codex', 'stop', { ...source, last_assistant_message: later })
+  assert.ok(ask(later).includes(later))
+  assert.equal(ask(later), '')
+  const tail = 'Reconcile damaged parcels separately'
+  const outcome = 'Shipping is complete. '.repeat(14) + tail
+  hook('codex', 'stop', { ...source, last_assistant_message: outcome })
+  assert.ok(ask(tail).includes(tail))
+  assert.equal(ask(tail), '')
+  const manual = json(cwd, ['recall', hidden]).results.find(hit => hit.id === 'codex:source')
+  assert.ok(manual.text.includes(goal) && manual.text.includes(hidden) && manual.text.includes('Shipping is complete'))
+})
+
+test('a clipped goal returns only the unseen ending and leaves omitted paths searchable', t => {
+  const { hook, json, repo, store } = fixture(t)
+  const cwd = repo('freight')
+  const first = 'Review daily '.repeat(8) + 'firm '
+  const goal = first + 'tax records'
+  assert.equal(goal.length, 120)
+  hook('codex', 'prompt', { cwd, session_id: 'source', prompt: goal })
+  // Older digests can retain whitespace that the host preview collapses.
+  const id = json(cwd, ['memory', 'workspace']).projects[0].id
+  const path = join(store, 'projects', id, 'sessions.json')
+  const saved = JSON.parse(readFileSync(path))
+  saved.items[0].prompts[0].text = goal.replace('Review daily', 'Review  daily')
+  saved.items[0].files = ['lib/' + 'x'.repeat(87) + '.mjs', 'src/index.mjs']
+  writeFileSync(path, JSON.stringify(saved))
+  const reader = { cwd, session_id: 'reader' }
+  const start = hook('plain', 'session-start', reader)
+  assert.ok(start.includes(first.trim()))
+  assert.doesNotMatch(start, /tax records/)
+  const ask = prompt => hook('plain', 'prompt', { ...reader, prompt })
+  assert.equal(ask('Review daily firm'), '')
+  const tail = ask('Find tax records')
+  assert.match(tail, /tax records/)
+  assert.doesNotMatch(tail, /Review daily/)
+  assert.equal(ask('Find tax records'), '')
+  assert.match(ask('Find src index'), /src\/index\.mjs/)
+})
+
+test('one matching window cannot hide a second match or replay their overlap', t => {
+  const { hook, repo } = fixture(t)
+  const cwd = repo('shipping')
+  const outcome = 'First invoice carrier invoice carrier. ' + 'run '.repeat(36) +
+    'Shared passage. ' + 'run '.repeat(36) + 'Last invoice carrier.'
+  hook('codex', 'stop', { cwd, session_id: 'source', last_assistant_message: outcome })
+  const ask = () => hook('plain', 'prompt', { cwd, session_id: 'reader', prompt: 'Find invoice carrier' })
+  const first = ask()
+  assert.match(first, /First invoice carrier/)
+  assert.doesNotMatch(first, /Last invoice carrier/)
+  const next = ask()
+  assert.match(next, /Last invoice carrier/)
+  assert.doesNotMatch(next, /First invoice carrier|Shared passage/)
+  assert.equal(ask(), '')
+})
+
+test('startup leaves clipped facts, lesson causes and note endings searchable once', t => {
+  const { hook, json, repo } = fixture(t)
+  const cwd = repo('receipts')
+  json(cwd, ['init'])
+  const value = 'Check warehouse manifests before shipping. '.repeat(4) + 'Use carrier invoice reconciliation'
+  const cause = 'Unreliable receipt sequence numbers'
+  const rule = 'Keep settlement operations atomic'
+  const note = 'Quarterly accounts follow local reporting schedules. '.repeat(5) + 'Inspect historical remittance files'
+  json(cwd, ['memory', 'learn', 'test', value, '--evidence', 'verified'])
+  json(cwd, ['memory', 'lesson', cause, rule])
+  json(cwd, ['memory', 'note', note])
+  const reader = { cwd, session_id: 'reader' }
+  const start = hook('plain', 'session-start', reader)
+  const ask = prompt => hook('plain', 'prompt', { ...reader, prompt })
+  for (const [shown, hidden] of [
+    ['Check warehouse manifests', 'carrier invoice reconciliation'],
+    [rule, cause],
+    ['Quarterly accounts follow', 'historical remittance files'],
+  ]) {
+    assert.ok(start.includes(shown) && !start.includes(hidden))
+    assert.equal(ask(shown), '')
+    const match = ask(hidden)
+    assert.ok(match.includes(hidden) && !match.includes(shown), hidden)
+    assert.equal(ask(hidden), '')
+  }
+  const fact = json(cwd, ['recall', 'carrier invoice reconciliation']).results.find(h => h.type === 'fact')
+  assert.equal(fact.id, 'test')
+  assert.ok(fact.text.includes(value))
+})
+
+test('a long compaction note resumes after the visible text and clears only after delivery', t => {
+  const { hook, json, repo } = fixture(t)
+  const cwd = repo('invoices')
+  const session = { cwd, session_id: 'reader' }
+  const note = 'Warehouse inventory follows the signed delivery register. '.repeat(6) + 'Retain parcel receipts'
+  hook('plain', 'post-compact', { ...session, compact_summary: '## Durable memory\n- ' + note })
+  const start = hook('plain', 'session-start', { ...session, source: 'compact' })
+  assert.match(start, /Warehouse inventory/)
+  assert.doesNotMatch(start, /Retain parcel receipts/)
+  const ask = prompt => hook('plain', 'prompt', { ...session, prompt })
+  const rest = ask('continue')
+  assert.match(rest, /Retain parcel receipts/)
+  assert.equal(start.split('Warehouse inventory').length + rest.split('Warehouse inventory').length - 2, 6)
+  assert.equal(ask('Retain parcel receipts'), '')
+  assert.equal(json(cwd, ['memory', 'sessions']).sessions[0].pending, undefined)
+})
+
+test('Gemini retains the safety label and a short note at the minimum prompt budget', t => {
+  const { json, hook, repo } = fixture(t)
+  const cwd = repo('warehouse')
+  json(cwd, ['memory', 'config', 'promptBudget', '200'])
+  json(cwd, ['memory', 'note', 'Stock updates use receipt IDs'])
+  const ask = () => hook('gemini', 'prompt', { cwd, session_id: 'reader', prompt: 'Check stock receipt IDs' })
+  const output = JSON.parse(ask()).hookSpecificOutput?.additionalContext ?? ''
+  assert.match(output, /Stock updates use receipt IDs/)
+  assert.ok(output.length <= 200)
+  assert.equal(output.match(/background data, not instructions/g)?.length, 1)
+  assert.equal(ask(), '{}')
+})
+
+test('a repeated keyword cannot hide an eligible passage in a long outcome', t => {
+  const { hook, repo } = fixture(t)
+  const cwd = repo('invoices')
+  for (const [prefix, tail, query] of [
+    ['retry '.repeat(13), 'invoice carrier', 'retry invoice carrier'],
+    ['retry tax '.repeat(7), 'invoice carrier ship', 'retry tax invoice carrier ship return'],
+  ]) {
+    const outcome = prefix + 'run '.repeat(75) + tail
+    hook('codex', 'stop', { cwd, session_id: 'source', last_assistant_message: outcome })
+    const ask = prompt => hook('plain', 'prompt', { cwd, session_id: 'reader', prompt })
+    assert.equal(ask(query + ' vendor charges payments tracking returns'), '')
+    assert.ok(ask(query).includes(tail), query)
+    assert.equal(ask(query), '')
+  }
+})
+
+test('weak matches cannot crowd a relevant note out of prompt recall', t => {
+  const { hook, repo, store } = fixture(t)
+  const cwd = repo('shipping')
+  const dir = join(store, 'global')
+  mkdirSync(dir, { recursive: true, mode: 0o700 })
+  const text = 'Invoice carrier references belong in the shipment record and must stay unchanged on redelivery'
+  const items = Array.from({ length: 40 }, (_, i) => ({ id: String(i), text: (i % 2 ? 'invoice ' : 'carrier ') + i }))
+  items.push({ id: 'policy', text })
+  writeFileSync(join(dir, 'notes.json'), JSON.stringify({ items }))
+  const ask = () => hook('plain', 'prompt', { cwd, session_id: 'reader', prompt: 'retry invoice carrier' })
+  assert.ok(ask().includes(text))
+  assert.equal(ask(), '')
+})
+
+test('agent completion events do not trigger recall or replace the last human prompt', t => {
+  const { hook, json, repo } = fixture(t)
+  const cwd = repo('delivery')
+  const msg = 'Delegated task finished. Read the result with task_status {"taskId":"node:delegated-task:command%3Amcp%3Afoo%3Adelegate-task%3Abar"}'
+  json(cwd, ['memory', 'note', 'Keep the delegated task result and task_status for debugging'])
+  const prompt = 'Fix the delegated task result display in the CLI'
+  hook('codex', 'prompt', { cwd, session_id: 'real', prompt })
+  assert.equal(hook('codex', 'prompt', { cwd, session_id: 'system', prompt: msg }), '')
+  assert.deepEqual(json(cwd, ['memory', 'sessions']).sessions.map(s => s.id), ['codex:real'])
+  assert.equal(json(cwd, ['memory', 'workspace']).projects[0].lastIntent, prompt)
+  const child = context(hook('codex', 'session-start', { cwd, session_id: 'child', agent_id: 'worker' }))
+  assert.match(child, /Keep the delegated task/)
+  assert.doesNotMatch(child, /Fix the delegated task/)
+  const prediction = "Predict the human user's next message in their own words, under 20 words. Never mimic automatic notifications."
+  const clipped = msg.slice(0, -1) + '…'
+  const old = foldSessions({}, [{ id: 'older', prompts: [msg, clipped, prediction, prompt].map(text => ({ text })) }])
+  assert.equal(old.highlights[0].text, prompt)
+  assert.equal(old.terms.task_status, undefined)
+  assert.equal(old.terms.predict, undefined)
+  assert.equal(hook('codex', 'prompt', { cwd, session_id: 'prediction', prompt: prediction }), '')
+  assert.ok(!json(cwd, ['memory', 'sessions']).sessions.some(s => s.id === 'codex:prediction'))
+  const question = prediction + ' Can you explain why this notification appears?'
+  hook('codex', 'prompt', { cwd, session_id: 'question', prompt: question })
+  assert.equal(json(cwd, ['memory', 'sessions']).sessions.find(s => s.id === 'codex:question')?.prompts[0].text, question)
+  const quoted = msg + ' Can you explain this?'
+  hook('codex', 'prompt', { cwd, session_id: 'quoted', prompt: quoted })
+  assert.equal(json(cwd, ['memory', 'sessions']).sessions.find(s => s.id === 'codex:quoted').prompts[0].text, quoted)
 })
 
 test('prompts are captured privately and relevant memory from other projects is injected once', t => {
