@@ -83,6 +83,22 @@ export function readJson(path, fallback) {
 const sleeper = new Int32Array(new SharedArrayBuffer(4))
 function pause(ms) { Atomics.wait(sleeper, 0, 0, ms) }
 
+// On Windows, replacing a file fails with EPERM, EACCES or EBUSY while another process has it open.
+// Readers take no lock and hold the file only briefly, so retry for up to a second instead of
+// dropping the write.
+function replaceFile(temp, path) {
+  const started = Date.now()
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return renameSync(temp, path)
+    } catch (error) {
+      const busy = process.platform === 'win32' && ['EPERM', 'EACCES', 'EBUSY'].includes(error.code)
+      if (!busy || Date.now() - started > 1000) throw error
+      pause(4 + Math.min(attempt, 16))
+    }
+  }
+}
+
 function alive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false
   try { process.kill(pid, 0); return true } catch (error) { return error.code === 'EPERM' }
@@ -166,7 +182,7 @@ export function updateJson(dir, name, transform, fallback = {}, { maxWait = Numb
     const next = transform(structuredClone(current))
     if (next === undefined) return current
     writeFileSync(temp, JSON.stringify(next, null, 1) + '\n', { flag: 'wx', mode: 0o600 })
-    renameSync(temp, path)
+    replaceFile(temp, path)
     return next
   } finally {
     rmSync(temp, { force: true })
@@ -188,7 +204,7 @@ export function writePrivateText(path, content) {
   ensureDir(dirname(path))
   const temp = path + '.' + randomUUID()
   writeFileSync(temp, content, { flag: 'wx', mode: 0o600 })
-  renameSync(temp, path)
+  replaceFile(temp, path)
 }
 
 export function logError(error) {
