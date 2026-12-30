@@ -5,6 +5,8 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import test from 'node:test'
 
+import { launch } from '../skills/orchestrator/scripts/project.mjs'
+
 const cli = resolve('bin/arnstack.mjs')
 const runner = resolve('skills/orchestrator/scripts/run.mjs')
 
@@ -58,6 +60,16 @@ test('on Windows a batch file can be the precheck, started without shell expansi
   write('100% sure.cmd', '@type nul > unwanted\r\n')
   call(['run', '--precheck', '100% sure.cmd'], { error: /cannot be started safely/ })
   assert.equal(existsSync(join(cwd, 'unwanted')), false)
+})
+
+test('on Windows a batch file starts with the system cmd.exe and never from a network folder', { skip: process.platform !== 'win32' }, t => {
+  const { write, cwd } = fixture(t)
+  write('ok.cmd', '@exit /b 0\r\n')
+  const comspec = process.env.ComSpec
+  t.after(() => { process.env.ComSpec = comspec })
+  process.env.ComSpec = join(cwd, 'not-cmd.exe')
+  assert.equal(launch(join(cwd, 'ok.cmd'), { cwd }).status, 0)
+  assert.throws(() => launch(join(cwd, 'ok.cmd'), { cwd: '\\\\server\\share\\project' }), /network path/)
 })
 
 test('file input uses the same coverage, revision and audit gates as stdin', t => {

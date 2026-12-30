@@ -51,8 +51,13 @@ export function projectRoot(start = process.cwd()) {
 export function launch(program, options) {
   if (process.platform !== 'win32' || !/\.(cmd|bat)$/i.test(program)) return spawnSync(program, [], options)
   if (/[%"]/.test(program)) throw Error('A batch file path with % or " cannot be started safely. Rename it.')
-  return spawnSync(process.env.ComSpec || 'cmd.exe', ['/d', '/v:off', '/s', '/c', `""${program}""`],
-    { ...options, windowsVerbatimArguments: true })
+  // cmd.exe cannot use a network folder as its current directory and would run the file in the Windows folder.
+  if (/^[\\/]{2}/.test(resolve(String(options?.cwd ?? '.')))) {
+    throw Error('A batch file cannot run with a network path (\\\\server\\share) as the project folder. Map it to a drive letter.')
+  }
+  // The system interpreter by its full path, so neither ComSpec nor the search path chooses what runs.
+  const shell = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'cmd.exe')
+  return spawnSync(shell, ['/d', '/v:off', '/s', '/c', `""${program}""`], { ...options, windowsVerbatimArguments: true })
 }
 
 // Only an explicit CLI path can select a program. Keep its output out of goal state and JSON responses.
