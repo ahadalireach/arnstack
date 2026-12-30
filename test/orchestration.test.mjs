@@ -211,6 +211,26 @@ test('files Git writes through a filter driver still invalidate checks', t => {
   assert.deepEqual(changedPaths(cwd, before, snapshot(cwd)), ['run.sh'])
 })
 
+for (const name of ['unset', 'unspecified']) {
+  test(`a filter driver named ${name} is still a filter driver`, t => {
+    const { cwd, git, write } = repo(t)
+    git('config', `filter.${name}.clean`, 'sed s/HI/hi/')
+    git('config', `filter.${name}.smudge`, 'sed s/hi/HI/')
+    write('.gitattributes', `*.sh filter=${name}\n`)
+    git('add', '-A')
+    git('commit', '-qm', 'attributes')
+    write('run.sh', 'echo hi\n')
+    const before = snapshot(cwd)
+    git('checkout', '-qb', 'feature')
+    git('add', '-A')
+    git('commit', '-qm', 'script')
+    git('checkout', '-q', '-')
+    git('merge', '-q', 'feature')
+    assert.equal(readFileSync(join(cwd, 'run.sh'), 'utf8'), 'echo HI\n')
+    assert.deepEqual(changedPaths(cwd, before, snapshot(cwd)), ['run.sh'])
+  })
+}
+
 test('edits to files Git is told not to check still invalidate checks', t => {
   const { cwd, git, write } = repo(t)
   write('run.sh', 'echo hi\n')

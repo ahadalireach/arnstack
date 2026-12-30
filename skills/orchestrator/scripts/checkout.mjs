@@ -146,6 +146,12 @@ function committed(root, tree, paths, track) {
 // the file on disk, whose bytes are what a checkout of the same commit gives.
 function writtenByGit(root, paths) {
   const written = new Set()
+  // `check-attr` prints "unspecified" or "unset" for a path with no filter, and the same word for a driver that
+  // really has that name. A word counts as "no filter" only while no such driver is configured.
+  let drivers = ''
+  try { drivers = git(root, ['config', '--get-regexp', '^filter\\.(unspecified|unset)\\.']) } catch { /* none */ }
+  const noFilter = ['unspecified', 'unset'].filter(word =>
+    !drivers.split('\n').some(line => line.startsWith(`filter.${word}.`)))
   for (const batch of chunks(paths)) {
     // `ls-files -v` tags a plain index entry H; assume-unchanged entries get lowercase tags, skip-worktree ones S.
     const checked = split(git(root, ['ls-files', '-v', '-z', '--', ...batch]))
@@ -155,7 +161,7 @@ function writtenByGit(root, paths) {
     const attributes = git(root, ['check-attr', '-z', 'filter', '--', ...checked]).split('\0')
     const plain = []
     for (let i = 0; i + 2 < attributes.length; i += 3) {
-      if (['unspecified', 'unset'].includes(attributes[i + 2])) plain.push(attributes[i])
+      if (noFilter.includes(attributes[i + 2])) plain.push(attributes[i])
     }
     if (!plain.length) continue
     const edited = new Set(split(git(root, ['diff-files', '--name-only', '-z', '--', ...plain])))
