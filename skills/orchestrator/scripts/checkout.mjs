@@ -138,6 +138,16 @@ function committed(root, tree, paths, track) {
   return found
 }
 
+// The id of the bytes Git writes for a committed file on checkout, after core.autocrlf, eol attributes and
+// smudge filters. Null when Git can't produce them.
+function checkedOut(root, tree, path) {
+  try {
+    return blob(execFileSync('git', ['cat-file', '--filters', tree + ':' + path], {
+      cwd: root, env, maxBuffer: 256 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'],
+    }))
+  } catch { return null }
+}
+
 // Outside Git every file is listed with its content id, skipping dependency and state folders.
 function folder(root) {
   const files = Object.create(null)
@@ -204,7 +214,15 @@ export function changedPaths(root, stored, current) {
   if (current.tree !== null) {
     const clean = Object.keys(stored.files).filter(path => !Object.hasOwn(current.files, path) &&
       /^100(644|755):/.test(stored.files[path]) && /^100(644|755):/.test(after[path]))
-    Object.assign(after, working(root, clean, track))
+    const disk = working(root, clean, track)
+    for (const path of clean) {
+      // Git also rewrites a committed file on checkout (core.autocrlf, eol attributes). When the committed blob
+      // is the verified one and the disk holds Git's own checkout of it, the file is unchanged.
+      const [mode, bytes] = disk[path]?.split(':') ?? []
+      const verified = stored.files[path].split(':')[1]
+      after[path] = bytes && bytes !== verified && after[path].split(':')[1] === verified &&
+        bytes === checkedOut(root, current.tree, path) ? mode + ':' + verified : disk[path]
+    }
   }
   const normalize = value => value && normal(value.split(':')[0], track) + ':' + value.split(':').slice(1).join(':')
   return [...new Set([...Object.keys(before), ...Object.keys(after)])].sort()

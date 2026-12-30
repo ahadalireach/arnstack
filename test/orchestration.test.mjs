@@ -1,7 +1,7 @@
 // End-to-end regressions for runs that used to stop midway.
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, truncateSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, truncateSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import test from 'node:test'
@@ -157,6 +157,25 @@ test('line ending changes invalidate checks even when Git normalizes the file', 
   git('commit', '-qm', 'normalized')
   assert.deepEqual(changedPaths(cwd, before, snapshot(cwd)), [])
   write('run.sh', 'echo hi\n')
+  assert.deepEqual(changedPaths(cwd, before, snapshot(cwd)), ['run.sh'])
+})
+
+test('checks stay valid when Git writes a committed file back with CRLF on checkout', t => {
+  const { cwd, git, write } = repo(t)
+  // Same effect as core.autocrlf=true, the Git for Windows default, but independent of the machine's config.
+  write('.gitattributes', '*.sh text eol=crlf\n')
+  git('add', '-A')
+  git('commit', '-qm', 'attributes')
+  write('run.sh', 'echo hi\n')
+  const before = snapshot(cwd)
+  git('checkout', '-qb', 'feature')
+  git('add', '-A')
+  git('commit', '-qm', 'script')
+  git('checkout', '-q', '-')
+  git('merge', '-q', 'feature')
+  assert.equal(readFileSync(join(cwd, 'run.sh'), 'utf8'), 'echo hi\r\n')
+  assert.deepEqual(changedPaths(cwd, before, snapshot(cwd)), [])
+  write('run.sh', 'echo bye\r\n')
   assert.deepEqual(changedPaths(cwd, before, snapshot(cwd)), ['run.sh'])
 })
 
