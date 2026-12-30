@@ -146,6 +146,7 @@ function committed(root, tree, paths, track) {
 // the file on disk, whose bytes are what a checkout of the same commit gives.
 function writtenByGit(root, paths) {
   const written = new Set()
+  if (!paths.length) return written
   // `check-attr` prints "unspecified" or "unset" for a path with no filter, and the same word for a driver that
   // really has that name. A word counts as "no filter" only while no such driver is configured.
   let drivers = ''
