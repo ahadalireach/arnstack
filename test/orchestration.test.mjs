@@ -220,8 +220,28 @@ test('edits to files Git is told not to check still invalidate checks', t => {
   git('update-index', '--assume-unchanged', 'run.sh')
   write('run.sh', 'echo bye\n')
   assert.deepEqual(changedPaths(cwd, before, snapshot(cwd)), ['run.sh'])
-  git('update-index', '--no-assume-unchanged', '--skip-worktree', 'run.sh')
+  git('update-index', '--no-assume-unchanged', 'run.sh')
+  git('update-index', '--skip-worktree', 'run.sh')
+  assert.match(git('ls-files', '-v', 'run.sh'), /^S /)
   assert.deepEqual(changedPaths(cwd, before, snapshot(cwd)), ['run.sh'])
+})
+
+test('an empty filter attribute on one file does not hide the files listed after it', t => {
+  const { cwd, git, write } = repo(t)
+  write('.gitattributes', '*.txt text eol=crlf\na.txt filter=\n')
+  git('add', '-A')
+  git('commit', '-qm', 'attributes')
+  write('a.txt', 'one\n')
+  write('b.txt', 'two\n')
+  const before = snapshot(cwd)
+  git('checkout', '-qb', 'feature')
+  git('add', '-A')
+  git('commit', '-qm', 'files')
+  git('checkout', '-q', '-')
+  git('merge', '-q', 'feature')
+  assert.equal(readFileSync(join(cwd, 'b.txt'), 'utf8'), 'two\r\n')
+  // a.txt has a filter value, even if empty, so its bytes are still compared; b.txt has none.
+  assert.deepEqual(changedPaths(cwd, before, snapshot(cwd)), ['a.txt'])
 })
 
 test('uncommitted submodule edits invalidate checks even at the same revision', t => {

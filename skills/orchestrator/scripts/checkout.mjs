@@ -142,7 +142,8 @@ function committed(root, tree, paths, track) {
 // the index, and `git diff-files` lists a file that no longer matches them, including after a hand change
 // of line endings that normalizes to the same blob. Left out: files Git is told not to check (assume-unchanged,
 // skip-worktree), which `git diff-files` skips, and files with a filter driver, whose checkout can change more
-// than line endings.
+// than line endings. A hand change that is staged afterwards counts as written by Git: the index then describes
+// the file on disk, whose bytes are what a checkout of the same commit gives.
 function writtenByGit(root, paths) {
   const written = new Set()
   for (const batch of chunks(paths)) {
@@ -150,7 +151,8 @@ function writtenByGit(root, paths) {
     const checked = split(git(root, ['ls-files', '-v', '-z', '--', ...batch]))
       .filter(entry => entry.startsWith('H ')).map(entry => entry.slice(2))
     if (!checked.length) continue
-    const attributes = split(git(root, ['check-attr', '-z', 'filter', '--', ...checked]))
+    // Three fields per path. A value can be empty (`filter=`), so empty fields are kept.
+    const attributes = git(root, ['check-attr', '-z', 'filter', '--', ...checked]).split('\0')
     const plain = []
     for (let i = 0; i + 2 < attributes.length; i += 3) {
       if (['unspecified', 'unset'].includes(attributes[i + 2])) plain.push(attributes[i])
