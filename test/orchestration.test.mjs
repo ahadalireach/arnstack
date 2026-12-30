@@ -211,6 +211,19 @@ test('files Git writes through a filter driver still invalidate checks', t => {
   assert.deepEqual(changedPaths(cwd, before, snapshot(cwd)), ['run.sh'])
 })
 
+test('edits to files Git is told not to check still invalidate checks', t => {
+  const { cwd, git, write } = repo(t)
+  write('run.sh', 'echo hi\n')
+  const before = snapshot(cwd)
+  git('add', '-A')
+  git('commit', '-qm', 'script')
+  git('update-index', '--assume-unchanged', 'run.sh')
+  write('run.sh', 'echo bye\n')
+  assert.deepEqual(changedPaths(cwd, before, snapshot(cwd)), ['run.sh'])
+  git('update-index', '--no-assume-unchanged', '--skip-worktree', 'run.sh')
+  assert.deepEqual(changedPaths(cwd, before, snapshot(cwd)), ['run.sh'])
+})
+
 test('uncommitted submodule edits invalidate checks even at the same revision', t => {
   const { cwd, git, write } = repo(t)
   const source = repo(t)

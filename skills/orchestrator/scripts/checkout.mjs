@@ -140,12 +140,17 @@ function committed(root, tree, paths, track) {
 
 // The paths whose current bytes Git wrote itself. Git records the size and times of each file it writes in
 // the index, and `git diff-files` lists a file that no longer matches them, including after a hand change
-// of line endings that normalizes to the same blob. Paths with a filter driver are left out, because their
-// checkout can change more than line endings.
+// of line endings that normalizes to the same blob. Left out: files Git is told not to check (assume-unchanged,
+// skip-worktree), which `git diff-files` skips, and files with a filter driver, whose checkout can change more
+// than line endings.
 function writtenByGit(root, paths) {
   const written = new Set()
   for (const batch of chunks(paths)) {
-    const attributes = split(git(root, ['check-attr', '-z', 'filter', '--', ...batch]))
+    // `ls-files -v` tags a plain index entry H; assume-unchanged entries get lowercase tags, skip-worktree ones S.
+    const checked = split(git(root, ['ls-files', '-v', '-z', '--', ...batch]))
+      .filter(entry => entry.startsWith('H ')).map(entry => entry.slice(2))
+    if (!checked.length) continue
+    const attributes = split(git(root, ['check-attr', '-z', 'filter', '--', ...checked]))
     const plain = []
     for (let i = 0; i + 2 < attributes.length; i += 3) {
       if (['unspecified', 'unset'].includes(attributes[i + 2])) plain.push(attributes[i])
