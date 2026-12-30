@@ -179,6 +179,38 @@ test('checks stay valid when Git writes a committed file back with CRLF on check
   assert.deepEqual(changedPaths(cwd, before, snapshot(cwd)), ['run.sh'])
 })
 
+test('a hand edit to the bytes Git would write on checkout still invalidates checks', t => {
+  const { cwd, git, write } = repo(t)
+  write('.gitattributes', '*.sh text eol=crlf\n')
+  git('add', '-A')
+  git('commit', '-qm', 'attributes')
+  write('run.sh', 'echo hi\n')
+  const before = snapshot(cwd)
+  git('add', '-A')
+  git('commit', '-qm', 'script')
+  assert.deepEqual(changedPaths(cwd, before, snapshot(cwd)), [])
+  write('run.sh', 'echo hi\r\n')
+  assert.deepEqual(changedPaths(cwd, before, snapshot(cwd)), ['run.sh'])
+})
+
+test('files Git writes through a filter driver still invalidate checks', t => {
+  const { cwd, git, write } = repo(t)
+  git('config', 'filter.loud.clean', 'sed s/HI/hi/')
+  git('config', 'filter.loud.smudge', 'sed s/hi/HI/')
+  write('.gitattributes', '*.sh filter=loud\n')
+  git('add', '-A')
+  git('commit', '-qm', 'attributes')
+  write('run.sh', 'echo hi\n')
+  const before = snapshot(cwd)
+  git('checkout', '-qb', 'feature')
+  git('add', '-A')
+  git('commit', '-qm', 'script')
+  git('checkout', '-q', '-')
+  git('merge', '-q', 'feature')
+  assert.equal(readFileSync(join(cwd, 'run.sh'), 'utf8'), 'echo HI\n')
+  assert.deepEqual(changedPaths(cwd, before, snapshot(cwd)), ['run.sh'])
+})
+
 test('uncommitted submodule edits invalidate checks even at the same revision', t => {
   const { cwd, git, write } = repo(t)
   const source = repo(t)

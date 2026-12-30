@@ -138,14 +138,23 @@ function committed(root, tree, paths, track) {
   return found
 }
 
-// The id of the bytes Git writes for a committed file on checkout, after core.autocrlf, eol attributes and
-// smudge filters. Null when Git can't produce them.
-function checkedOut(root, tree, path) {
-  try {
-    return blob(execFileSync('git', ['cat-file', '--filters', tree + ':' + path], {
-      cwd: root, env, maxBuffer: 256 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'],
-    }))
-  } catch { return null }
+// The paths whose current bytes Git wrote itself. Git records the size and times of each file it writes in
+// the index, and `git diff-files` lists a file that no longer matches them, including after a hand change
+// of line endings that normalizes to the same blob. Paths with a filter driver are left out, because their
+// checkout can change more than line endings.
+function writtenByGit(root, paths) {
+  const written = new Set()
+  for (const batch of chunks(paths)) {
+    const attributes = split(git(root, ['check-attr', '-z', 'filter', '--', ...batch]))
+    const plain = []
+    for (let i = 0; i + 2 < attributes.length; i += 3) {
+      if (['unspecified', 'unset'].includes(attributes[i + 2])) plain.push(attributes[i])
+    }
+    if (!plain.length) continue
+    const edited = new Set(split(git(root, ['diff-files', '--name-only', '-z', '--', ...plain])))
+    for (const path of plain) if (!edited.has(path)) written.add(path)
+  }
+  return written
 }
 
 // Outside Git every file is listed with its content id, skipping dependency and state folders.
@@ -215,13 +224,14 @@ export function changedPaths(root, stored, current) {
     const clean = Object.keys(stored.files).filter(path => !Object.hasOwn(current.files, path) &&
       /^100(644|755):/.test(stored.files[path]) && /^100(644|755):/.test(after[path]))
     const disk = working(root, clean, track)
+    // Git also writes a committed file again on checkout, converting line endings for core.autocrlf and eol
+    // attributes. When the commit holds the verified bytes and Git wrote the file on disk, it is unchanged.
+    const id = value => value?.split(':')[1]
+    const rewritten = clean.filter(path => disk[path] && id(disk[path]) !== id(stored.files[path]) &&
+      id(after[path]) === id(stored.files[path]))
+    const written = writtenByGit(root, rewritten)
     for (const path of clean) {
-      // Git also rewrites a committed file on checkout (core.autocrlf, eol attributes). When the committed blob
-      // is the verified one and the disk holds Git's own checkout of it, the file is unchanged.
-      const [mode, bytes] = disk[path]?.split(':') ?? []
-      const verified = stored.files[path].split(':')[1]
-      after[path] = bytes && bytes !== verified && after[path].split(':')[1] === verified &&
-        bytes === checkedOut(root, current.tree, path) ? mode + ':' + verified : disk[path]
+      after[path] = written.has(path) ? disk[path].split(':')[0] + ':' + id(stored.files[path]) : disk[path]
     }
   }
   const normalize = value => value && normal(value.split(':')[0], track) + ':' + value.split(':').slice(1).join(':')
