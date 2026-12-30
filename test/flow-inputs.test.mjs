@@ -17,7 +17,7 @@ function fixture(t) {
   write('BRD.md', 'Create an order')
   const call = (args, { script = runner, input = '', error } = {}) => {
     const result = spawnSync(process.execPath, [script, ...args], {
-      env: { HOME: home, PATH: process.env.PATH, DISABLE_TELEMETRY: '1' },
+      env: { HOME: home, USERPROFILE: home, PATH: process.env.PATH, DISABLE_TELEMETRY: '1' },
       cwd, encoding: 'utf8', input, timeout: 10000,
     })
     assert.equal(result.status, error ? 1 : 0, args.join(' ') + result.stderr)
@@ -27,7 +27,7 @@ function fixture(t) {
   return { call, write, cwd, home }
 }
 
-test('orca.yaml is passive and only the explicitly named precheck runs', t => {
+test('orca.yaml is passive and only the explicitly named precheck runs', { skip: process.platform === 'win32' }, t => {
   const { call, write, cwd, home } = fixture(t)
   write('orca.yaml', 'precheck: ./untrusted\n')
   write('untrusted', '#!/bin/sh\ntouch unwanted\n')
@@ -44,6 +44,19 @@ test('orca.yaml is passive and only the explicitly named precheck runs', t => {
   assert.equal(JSON.parse(status).goal, 'second')
   assert.ok(existsSync(join(cwd, 'checked')))
   call(['resume', '--precheck', 'untrusted'], { error: /Use run/ })
+  assert.equal(existsSync(join(cwd, 'unwanted')), false)
+})
+
+test('on Windows a batch file can be the precheck, started without shell expansion', { skip: process.platform !== 'win32' }, t => {
+  const { call, write, cwd } = fixture(t)
+  write('reject run.cmd', '@exit /b 7\r\n')
+  call(['run', '--precheck', 'reject run.cmd'], { error: /Precheck failed .*exit 7.*Skipping run/ })
+  write('check & echo.cmd', '@echo checking\r\n@type nul > checked\r\n')
+  const status = call(['run', '--precheck', 'check & echo.cmd', '--goal', 'second', '--json'])
+  assert.equal(JSON.parse(status).goal, 'second')
+  assert.ok(existsSync(join(cwd, 'checked')))
+  write('100% sure.cmd', '@type nul > unwanted\r\n')
+  call(['run', '--precheck', '100% sure.cmd'], { error: /cannot be started safely/ })
   assert.equal(existsSync(join(cwd, 'unwanted')), false)
 })
 
